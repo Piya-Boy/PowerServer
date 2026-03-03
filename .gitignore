@@ -63,3 +63,9 @@ new_templates/
 backend/dev-data/
 /.vscode
 /.vscode1
+
+# Mobile app
+/mobile/node_modules/
+/mobile/.expo/
+/mobile/android/
+/mobile/ios/

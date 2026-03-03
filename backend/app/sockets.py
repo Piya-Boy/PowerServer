@@ -9,7 +9,7 @@ from app.services.system_service import SystemService
 from app.services.log_service import LogService, LogStreamer
 from app.services.docker_service import DockerService
 
-socketio = SocketIO()
+socketio = SocketIO(manage_session=False)
 log_streamer = LogStreamer()
 
 # Store active metric subscriptions

@@ -199,6 +199,10 @@ def create_app(config_name=None):
     from app.middleware.query_profiler import register_query_profiler
     register_query_profiler(app)
 
+    # Register blueprints - Push Notifications
+    from app.api.push import push_bp
+    app.register_blueprint(push_bp, url_prefix='/api/v1/push')
+
     # Create database tables
     with app.app_context():
         db.create_all()
