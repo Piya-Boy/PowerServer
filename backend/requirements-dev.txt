@@ -1,0 +1,3 @@
+# Test runner (required for backend/tests)
+-r requirements.txt
+pytest>=7.0.0

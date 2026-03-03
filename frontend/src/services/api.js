@@ -3067,6 +3067,36 @@ class ApiService {
     async getMailLogs(lines = 100) {
         return this.request(`/email/logs?lines=${lines}`);
     }
+
+    // ========================================
+    // Cache Management endpoints
+    // ========================================
+    async getCacheStats() {
+        return this.request('/cache/stats');
+    }
+
+    async clearCache() {
+        return this.request('/cache/clear', { method: 'POST' });
+    }
+
+    async invalidateCacheKey(key) {
+        return this.request(`/cache/key/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    }
+
+    // ========================================
+    // Background Jobs endpoints
+    // ========================================
+    async getJobStatus() {
+        return this.request('/jobs/status');
+    }
+
+    async getActiveJobs() {
+        return this.request('/jobs/active');
+    }
+
+    async getScheduledJobs() {
+        return this.request('/jobs/scheduled');
+    }
 }
 
 export const api = new ApiService();

@@ -26,6 +26,17 @@ class Config:
     # CORS - Allow both dev server and Flask server
     CORS_ORIGINS = os.environ.get('CORS_ORIGINS', 'http://localhost:5173,http://localhost:5274,http://localhost:5000,http://127.0.0.1:5173,http://127.0.0.1:5274,http://127.0.0.1:5000').split(',')
 
+    # Redis (optional - falls back to in-memory cache)
+    REDIS_URL = os.environ.get('REDIS_URL', '')
+    CACHE_ENABLED = os.environ.get('CACHE_ENABLED', 'true').lower() in ('true', '1', 'yes')
+    CACHE_DEFAULT_TTL = int(os.environ.get('CACHE_DEFAULT_TTL', '60'))
+
+    # CDN (optional - for static asset serving)
+    CDN_URL = os.environ.get('CDN_URL', '')
+
+    # Celery (optional - falls back to threading)
+    CELERY_BROKER_URL = os.environ.get('CELERY_BROKER_URL', os.environ.get('REDIS_URL', ''))
+
 
 class DevelopmentConfig(Config):
     DEBUG = True

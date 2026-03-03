@@ -54,3 +54,9 @@ requests==2.32.5
 
 # S3-compatible storage (AWS S3, Backblaze B2, MinIO, Wasabi)
 boto3==1.35.0
+
+# Redis (optional - for caching and Celery broker)
+redis==5.2.1
+
+# Celery (optional - for background job queue)
+celery[redis]==5.4.0

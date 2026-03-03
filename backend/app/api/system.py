@@ -7,6 +7,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.models import User
 from app.services.system_service import SystemService
 from app.services.resource_tier_service import ResourceTierService
+from app.services.cache_service import cached
 
 # Cache for update check (to avoid hitting GitHub API too often)
 _update_cache = {
@@ -122,6 +123,7 @@ def check_update():
 
 @system_bp.route('/metrics', methods=['GET'])
 @jwt_required()
+@cached(ttl=10, key_prefix='system:metrics')
 def get_metrics():
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
@@ -135,6 +137,7 @@ def get_metrics():
 
 @system_bp.route('/info', methods=['GET'])
 @jwt_required()
+@cached(ttl=30, key_prefix='system:info')
 def get_system_info():
     """Get system information (hostname, IP, kernel, CPU info)."""
     current_user_id = get_jwt_identity()
@@ -233,6 +236,7 @@ def get_server_time():
 
 @system_bp.route('/timezones', methods=['GET'])
 @jwt_required()
+@cached(ttl=3600, key_prefix='system:timezones')
 def get_timezones():
     """Get list of available timezones."""
     current_user_id = get_jwt_identity()

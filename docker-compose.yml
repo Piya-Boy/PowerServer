@@ -68,6 +68,84 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  redis:
+    image: redis:7-alpine
+    container_name: serverkit-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - serverkit-redis:/data
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: serverkit-celery-worker
+    command: celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=2
+    environment:
+      - FLASK_ENV=development
+      - SECRET_KEY=dev-secret-key-not-for-production
+      - JWT_SECRET_KEY=dev-jwt-key-not-for-production
+      - DATABASE_URL=sqlite:////app/instance/serverkit.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+    volumes:
+      - serverkit-data:/app/instance
+      - serverkit-config:/etc/serverkit
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: serverkit-celery-beat
+    command: celery -A app.celery_app:celery_app beat --loglevel=info
+    environment:
+      - FLASK_ENV=development
+      - SECRET_KEY=dev-secret-key-not-for-production
+      - JWT_SECRET_KEY=dev-jwt-key-not-for-production
+      - DATABASE_URL=sqlite:////app/instance/serverkit.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+    volumes:
+      - serverkit-data:/app/instance
+      - serverkit-config:/etc/serverkit
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 networks:
   serverkit-network:
     driver: bridge
@@ -78,3 +156,6 @@ volumes:
     name: serverkit-data
   serverkit-config:
     name: serverkit-config
+  serverkit-redis:
+    name: serverkit-redis
+
