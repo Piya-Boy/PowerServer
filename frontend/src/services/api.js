@@ -1232,15 +1232,74 @@ class ApiService {
         return this.request('/backups/schedules');
     }
 
-    async addBackupSchedule(name, backupType, target, scheduleTime, days = null) {
+    async addBackupSchedule(name, backupType, target, scheduleTime, days = null, uploadRemote = false) {
         return this.request('/backups/schedules', {
             method: 'POST',
-            body: { name, backup_type: backupType, target, schedule_time: scheduleTime, days }
+            body: { name, backup_type: backupType, target, schedule_time: scheduleTime, days, upload_remote: uploadRemote }
+        });
+    }
+
+    async updateBackupSchedule(scheduleId, updates) {
+        return this.request(`/backups/schedules/${scheduleId}`, {
+            method: 'PUT',
+            body: updates
         });
     }
 
     async removeBackupSchedule(scheduleId) {
         return this.request(`/backups/schedules/${scheduleId}`, { method: 'DELETE' });
+    }
+
+    async backupFiles(filePaths, name = null) {
+        return this.request('/backups/files', {
+            method: 'POST',
+            body: { paths: filePaths, name }
+        });
+    }
+
+    // Remote Storage
+    async getStorageConfig() {
+        return this.request('/backups/storage');
+    }
+
+    async updateStorageConfig(config) {
+        return this.request('/backups/storage', {
+            method: 'PUT',
+            body: config
+        });
+    }
+
+    async testStorageConnection(config = null) {
+        return this.request('/backups/storage/test', {
+            method: 'POST',
+            body: config || {}
+        });
+    }
+
+    async uploadBackupToRemote(backupPath) {
+        return this.request('/backups/upload', {
+            method: 'POST',
+            body: { backup_path: backupPath }
+        });
+    }
+
+    async verifyRemoteBackup(remoteKey, localPath) {
+        return this.request('/backups/verify', {
+            method: 'POST',
+            body: { remote_key: remoteKey, local_path: localPath }
+        });
+    }
+
+    async listRemoteBackups(prefix = null) {
+        const params = prefix ? `?prefix=${encodeURIComponent(prefix)}` : '';
+        return this.request(`/backups/remote${params}`);
+    }
+
+    async downloadRemoteBackup(remoteKey, localPath = null) {
+        return this.request('/backups/remote/download', {
+            method: 'POST',
+            body: { remote_key: remoteKey, local_path: localPath }
+        });
     }
 
     // ========================================
@@ -2845,6 +2904,198 @@ class ApiService {
         // Returns the download URL, caller should redirect or fetch
         const baseUrl = this.baseUrl.replace('/api/v1', '');
         return `${baseUrl}/api/servers/agent/download/${os}/${arch}`;
+    }
+
+    // ── Email Server ──
+
+    async getEmailStatus() {
+        return this.request('/email/status');
+    }
+
+    async installEmailServer(data = {}) {
+        return this.request('/email/install', { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async controlEmailService(component, action) {
+        return this.request(`/email/service/${component}/${action}`, { method: 'POST' });
+    }
+
+    // Email Domains
+    async getEmailDomains() {
+        return this.request('/email/domains');
+    }
+
+    async addEmailDomain(data) {
+        return this.request('/email/domains', { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async getEmailDomain(domainId) {
+        return this.request(`/email/domains/${domainId}`);
+    }
+
+    async deleteEmailDomain(domainId) {
+        return this.request(`/email/domains/${domainId}`, { method: 'DELETE' });
+    }
+
+    async verifyEmailDNS(domainId) {
+        return this.request(`/email/domains/${domainId}/verify-dns`, { method: 'POST' });
+    }
+
+    async deployEmailDNS(domainId) {
+        return this.request(`/email/domains/${domainId}/deploy-dns`, { method: 'POST' });
+    }
+
+    // Email Accounts
+    async getEmailAccounts(domainId) {
+        return this.request(`/email/domains/${domainId}/accounts`);
+    }
+
+    async createEmailAccount(domainId, data) {
+        return this.request(`/email/domains/${domainId}/accounts`, { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async getEmailAccount(accountId) {
+        return this.request(`/email/accounts/${accountId}`);
+    }
+
+    async updateEmailAccount(accountId, data) {
+        return this.request(`/email/accounts/${accountId}`, { method: 'PUT', body: JSON.stringify(data) });
+    }
+
+    async deleteEmailAccount(accountId) {
+        return this.request(`/email/accounts/${accountId}`, { method: 'DELETE' });
+    }
+
+    async changeEmailPassword(accountId, password) {
+        return this.request(`/email/accounts/${accountId}/password`, { method: 'POST', body: JSON.stringify({ password }) });
+    }
+
+    // Email Aliases
+    async getEmailAliases(domainId) {
+        return this.request(`/email/domains/${domainId}/aliases`);
+    }
+
+    async createEmailAlias(domainId, data) {
+        return this.request(`/email/domains/${domainId}/aliases`, { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async deleteEmailAlias(aliasId) {
+        return this.request(`/email/aliases/${aliasId}`, { method: 'DELETE' });
+    }
+
+    // Email Forwarding
+    async getEmailForwarding(accountId) {
+        return this.request(`/email/accounts/${accountId}/forwarding`);
+    }
+
+    async createEmailForwarding(accountId, data) {
+        return this.request(`/email/accounts/${accountId}/forwarding`, { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async updateEmailForwarding(ruleId, data) {
+        return this.request(`/email/forwarding/${ruleId}`, { method: 'PUT', body: JSON.stringify(data) });
+    }
+
+    async deleteEmailForwarding(ruleId) {
+        return this.request(`/email/forwarding/${ruleId}`, { method: 'DELETE' });
+    }
+
+    // DNS Providers
+    async getEmailDNSProviders() {
+        return this.request('/email/dns-providers');
+    }
+
+    async addEmailDNSProvider(data) {
+        return this.request('/email/dns-providers', { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async deleteEmailDNSProvider(providerId) {
+        return this.request(`/email/dns-providers/${providerId}`, { method: 'DELETE' });
+    }
+
+    async testEmailDNSProvider(providerId) {
+        return this.request(`/email/dns-providers/${providerId}/test`, { method: 'POST' });
+    }
+
+    async getEmailDNSZones(providerId) {
+        return this.request(`/email/dns-providers/${providerId}/zones`);
+    }
+
+    // SpamAssassin
+    async getSpamConfig() {
+        return this.request('/email/spam/config');
+    }
+
+    async updateSpamConfig(data) {
+        return this.request('/email/spam/config', { method: 'PUT', body: JSON.stringify(data) });
+    }
+
+    async updateSpamRules() {
+        return this.request('/email/spam/update-rules', { method: 'POST' });
+    }
+
+    // Roundcube Webmail
+    async getWebmailStatus() {
+        return this.request('/email/webmail/status');
+    }
+
+    async installWebmail(data = {}) {
+        return this.request('/email/webmail/install', { method: 'POST', body: JSON.stringify(data) });
+    }
+
+    async controlWebmail(action) {
+        return this.request(`/email/webmail/service/${action}`, { method: 'POST' });
+    }
+
+    async configureWebmailProxy(domain) {
+        return this.request('/email/webmail/configure-proxy', { method: 'POST', body: JSON.stringify({ domain }) });
+    }
+
+    // Mail Queue & Logs
+    async getMailQueue() {
+        return this.request('/email/queue');
+    }
+
+    async flushMailQueue() {
+        return this.request('/email/queue/flush', { method: 'POST' });
+    }
+
+    async deleteMailQueueItem(queueId) {
+        return this.request(`/email/queue/${queueId}`, { method: 'DELETE' });
+    }
+
+    async getMailLogs(lines = 100) {
+        return this.request(`/email/logs?lines=${lines}`);
+    }
+
+    // ========================================
+    // Cache Management endpoints
+    // ========================================
+    async getCacheStats() {
+        return this.request('/cache/stats');
+    }
+
+    async clearCache() {
+        return this.request('/cache/clear', { method: 'POST' });
+    }
+
+    async invalidateCacheKey(key) {
+        return this.request(`/cache/key/${encodeURIComponent(key)}`, { method: 'DELETE' });
+    }
+
+    // ========================================
+    // Background Jobs endpoints
+    // ========================================
+    async getJobStatus() {
+        return this.request('/jobs/status');
+    }
+
+    async getActiveJobs() {
+        return this.request('/jobs/active');
+    }
+
+    async getScheduledJobs() {
+        return this.request('/jobs/scheduled');
     }
 }
 

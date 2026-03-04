@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react';
+import React, { Suspense, useEffect } from 'react';
 import { BrowserRouter as Router, Routes, Route, Navigate, useLocation } from 'react-router-dom';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
 import { ToastProvider } from './contexts/ToastContext';
@@ -6,35 +6,40 @@ import { ThemeProvider } from './contexts/ThemeContext';
 import { ResourceTierProvider } from './contexts/ResourceTierContext';
 import { ToastContainer } from './components/Toast';
 import DashboardLayout from './layouts/DashboardLayout';
-import Dashboard from './pages/Dashboard';
-import Login from './pages/Login';
-import Register from './pages/Register';
-import Setup from './pages/Setup';
-import Applications from './pages/Applications';
-import ApplicationDetail from './pages/ApplicationDetail';
-import Docker from './pages/Docker';
-import Databases from './pages/Databases';
-import Domains from './pages/Domains';
-import Monitoring from './pages/Monitoring';
-import Backups from './pages/Backups';
-import Terminal from './pages/Terminal';
-import Settings from './pages/Settings';
-import FileManager from './pages/FileManager';
-import FTPServer from './pages/FTPServer';
+import LoadingSpinner from './components/LoadingSpinner';
+
+// Lazy-loaded pages for code splitting
+const Dashboard = React.lazy(() => import('./pages/Dashboard'));
+const Login = React.lazy(() => import('./pages/Login'));
+const Register = React.lazy(() => import('./pages/Register'));
+const Setup = React.lazy(() => import('./pages/Setup'));
+const Applications = React.lazy(() => import('./pages/Applications'));
+const ApplicationDetail = React.lazy(() => import('./pages/ApplicationDetail'));
+const Docker = React.lazy(() => import('./pages/Docker'));
+const Databases = React.lazy(() => import('./pages/Databases'));
+const Domains = React.lazy(() => import('./pages/Domains'));
+const Monitoring = React.lazy(() => import('./pages/Monitoring'));
+const Backups = React.lazy(() => import('./pages/Backups'));
+const Terminal = React.lazy(() => import('./pages/Terminal'));
+const Settings = React.lazy(() => import('./pages/Settings'));
+const FileManager = React.lazy(() => import('./pages/FileManager'));
+const FTPServer = React.lazy(() => import('./pages/FTPServer'));
 // Firewall is now part of Security page
-import Git from './pages/Git';
-import CronJobs from './pages/CronJobs';
-import Security from './pages/Security';
-import Templates from './pages/Templates';
-import WorkflowBuilder from './pages/WorkflowBuilder';
-import Servers from './pages/Servers';
-import ServerDetail from './pages/ServerDetail';
-import Downloads from './pages/Downloads';
-import WordPress from './pages/WordPress';
-import WordPressDetail from './pages/WordPressDetail';
-import WordPressProjects from './pages/WordPressProjects';
-import WordPressProject from './pages/WordPressProject';
-import SSLCertificates from './pages/SSLCertificates';
+const Git = React.lazy(() => import('./pages/Git'));
+const CronJobs = React.lazy(() => import('./pages/CronJobs'));
+const Security = React.lazy(() => import('./pages/Security'));
+const Templates = React.lazy(() => import('./pages/Templates'));
+const WorkflowBuilder = React.lazy(() => import('./pages/WorkflowBuilder'));
+const Servers = React.lazy(() => import('./pages/Servers'));
+const ServerDetail = React.lazy(() => import('./pages/ServerDetail'));
+const Downloads = React.lazy(() => import('./pages/Downloads'));
+const WordPress = React.lazy(() => import('./pages/WordPress'));
+const WordPressDetail = React.lazy(() => import('./pages/WordPressDetail'));
+const WordPressProjects = React.lazy(() => import('./pages/WordPressProjects'));
+const WordPressProject = React.lazy(() => import('./pages/WordPressProject'));
+const SSLCertificates = React.lazy(() => import('./pages/SSLCertificates'));
+const Email = React.lazy(() => import('./pages/Email'));
+const Performance = React.lazy(() => import('./pages/Performance'));
 
 // Page title mapping
 const PAGE_TITLES = {
@@ -56,11 +61,13 @@ const PAGE_TITLES = {
     '/git': 'Git Repositories',
     '/files': 'File Manager',
     '/ftp': 'FTP Server',
+    '/email': 'Email Server',
     '/monitoring': 'Monitoring',
     '/backups': 'Backups',
     '/cron': 'Cron Jobs',
     '/security': 'Security',
     '/terminal': 'Terminal',
+    '/performance': 'Performance',
     '/settings': 'Settings',
 };
 
@@ -135,58 +142,62 @@ function AppRoutes() {
     const { registrationEnabled } = useAuth();
 
     return (
-        <Routes>
-            <Route path="/setup" element={
-                <SetupRoute>
-                    <Setup />
-                </SetupRoute>
-            } />
-            <Route path="/login" element={
-                <PublicRoute>
-                    <Login />
-                </PublicRoute>
-            } />
-            {registrationEnabled && (
-                <Route path="/register" element={
+        <Suspense fallback={<LoadingSpinner />}>
+            <Routes>
+                <Route path="/setup" element={
+                    <SetupRoute>
+                        <Setup />
+                    </SetupRoute>
+                } />
+                <Route path="/login" element={
                     <PublicRoute>
-                        <Register />
+                        <Login />
                     </PublicRoute>
                 } />
-            )}
-            <Route path="/" element={
-                <PrivateRoute>
-                    <DashboardLayout />
-                </PrivateRoute>
-            }>
-                <Route index element={<Dashboard />} />
-                <Route path="apps" element={<Applications />} />
-                <Route path="apps/:id" element={<ApplicationDetail />} />
-                <Route path="wordpress" element={<WordPress />} />
-                <Route path="wordpress/projects" element={<WordPressProjects />} />
-                <Route path="wordpress/projects/:id" element={<WordPressProject />} />
-                <Route path="wordpress/:id" element={<WordPressDetail />} />
-                <Route path="templates" element={<Templates />} />
-                <Route path="workflow" element={<WorkflowBuilder />} />
-                <Route path="domains" element={<Domains />} />
-                <Route path="databases" element={<Databases />} />
-                <Route path="ssl" element={<SSLCertificates />} />
-                <Route path="docker" element={<Docker />} />
-                <Route path="servers" element={<Servers />} />
-                <Route path="servers/:id" element={<ServerDetail />} />
-                <Route path="servers/:id/docker" element={<ServerDetail />} />
-                <Route path="downloads" element={<Downloads />} />
-                <Route path="firewall" element={<Navigate to="/security" replace />} />
-                <Route path="git" element={<Git />} />
-                <Route path="files" element={<FileManager />} />
-                <Route path="ftp" element={<FTPServer />} />
-                <Route path="monitoring" element={<Monitoring />} />
-                <Route path="backups" element={<Backups />} />
-                <Route path="cron" element={<CronJobs />} />
-                <Route path="security" element={<Security />} />
-                <Route path="terminal" element={<Terminal />} />
-                <Route path="settings" element={<Settings />} />
-            </Route>
-        </Routes>
+                {registrationEnabled && (
+                    <Route path="/register" element={
+                        <PublicRoute>
+                            <Register />
+                        </PublicRoute>
+                    } />
+                )}
+                <Route path="/" element={
+                    <PrivateRoute>
+                        <DashboardLayout />
+                    </PrivateRoute>
+                }>
+                    <Route index element={<Dashboard />} />
+                    <Route path="apps" element={<Applications />} />
+                    <Route path="apps/:id" element={<ApplicationDetail />} />
+                    <Route path="wordpress" element={<WordPress />} />
+                    <Route path="wordpress/projects" element={<WordPressProjects />} />
+                    <Route path="wordpress/projects/:id" element={<WordPressProject />} />
+                    <Route path="wordpress/:id" element={<WordPressDetail />} />
+                    <Route path="templates" element={<Templates />} />
+                    <Route path="workflow" element={<WorkflowBuilder />} />
+                    <Route path="domains" element={<Domains />} />
+                    <Route path="databases" element={<Databases />} />
+                    <Route path="ssl" element={<SSLCertificates />} />
+                    <Route path="docker" element={<Docker />} />
+                    <Route path="servers" element={<Servers />} />
+                    <Route path="servers/:id" element={<ServerDetail />} />
+                    <Route path="servers/:id/docker" element={<ServerDetail />} />
+                    <Route path="downloads" element={<Downloads />} />
+                    <Route path="firewall" element={<Navigate to="/security" replace />} />
+                    <Route path="git" element={<Git />} />
+                    <Route path="files" element={<FileManager />} />
+                    <Route path="ftp" element={<FTPServer />} />
+                    <Route path="email" element={<Email />} />
+                    <Route path="monitoring" element={<Monitoring />} />
+                    <Route path="backups" element={<Backups />} />
+                    <Route path="cron" element={<CronJobs />} />
+                    <Route path="security" element={<Security />} />
+                    <Route path="terminal" element={<Terminal />} />
+                    <Route path="performance" element={<Performance />} />
+                    <Route path="settings" element={<Settings />} />
+                </Route>
+            </Routes>
+        </Suspense>
     );
 }
 

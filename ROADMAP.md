@@ -8,6 +8,7 @@ This document outlines the development roadmap for ServerKit. Features are organ
 
 ### Recently Completed
 
+- **Email Server Management** - Postfix + Dovecot + SpamAssassin + OpenDKIM + Roundcube, DNS API (Cloudflare/Route53)
 - **Two-Factor Authentication (2FA)** - TOTP-based with backup codes
 - **Notification Webhooks** - Discord, Slack, Telegram, generic webhooks
 - **ClamAV Integration** - Malware scanning with quarantine
@@ -151,32 +152,33 @@ This document outlines the development roadmap for ServerKit. Features are organ
 
 ---
 
-## Phase 12: Backup & Restore (Planned)
+## Phase 12: Backup & Restore (Completed)
 
 **Priority: High**
 
-- [ ] Automated database backups
-- [ ] File/directory backups
-- [ ] S3-compatible storage support
-- [ ] Backblaze B2 integration
-- [ ] Backup scheduling
-- [ ] One-click restore
-- [ ] Backup retention policies
-- [ ] Offsite backup verification
+- [x] Automated database backups
+- [x] File/directory backups
+- [x] S3-compatible storage support
+- [x] Backblaze B2 integration
+- [x] Backup scheduling
+- [x] One-click restore
+- [x] Backup retention policies
+- [x] Offsite backup verification
 
 ---
 
-## Phase 13: Email Server Management (Planned)
+## Phase 13: Email Server Management (Completed)
 
 **Priority: Medium**
 
-- [ ] Postfix mail server setup
-- [ ] Dovecot IMAP/POP3 configuration
-- [ ] Email account management
-- [ ] Spam filtering (SpamAssassin)
-- [ ] DKIM/SPF/DMARC configuration
-- [ ] Webmail interface integration
-- [ ] Email forwarding rules
+- [x] Postfix mail server setup
+- [x] Dovecot IMAP/POP3 configuration
+- [x] Email account management
+- [x] Spam filtering (SpamAssassin)
+- [x] DKIM/SPF/DMARC configuration
+- [x] Webmail interface integration (Roundcube via Docker)
+- [x] Email forwarding rules
+- [x] DNS API integration (Cloudflare & Route53)
 
 ---
 
@@ -233,15 +235,15 @@ This document outlines the development roadmap for ServerKit. Features are organ
 
 ---
 
-## Phase 18: Performance Optimization (Planned)
+## Phase 18: Performance Optimization (Completed)
 
-**Priority: Low**
+**Priority: High**
 
-- [ ] Redis caching integration
-- [ ] Database query optimization
-- [ ] Static asset CDN support
-- [ ] Lazy loading for large datasets
-- [ ] Background job queue (Celery)
+- [x] Redis caching integration
+- [x] Database query optimization
+- [x] Static asset CDN support
+- [x] Lazy loading for large datasets
+- [x] Background job queue (Celery)
 
 ---
 
@@ -275,7 +277,7 @@ This document outlines the development roadmap for ServerKit. Features are organ
 | v1.0.0 | Production-ready stable release | Planned |
 | v1.1.0 | Multi-server, Git deployment | Planned |
 | v1.2.0 | Backups, Advanced SSL, Advanced Security | Planned |
-| v1.3.0 | Email server, API enhancements | Planned |
+| v1.3.0 | Email server, API enhancements | Email server completed |
 | v1.4.0 | Team & permissions | Planned |
 | v1.5.0 | Performance optimizations | Planned |
 | v2.0.0 | Mobile app, Marketplace | Future |
@@ -304,5 +306,5 @@ Have a feature idea? Open an issue on GitHub with the `enhancement` label.
 
 <p align="center">
   <strong>ServerKit Roadmap</strong><br>
-  Last updated: January 2026
+  Last updated: March 2026
 </p>

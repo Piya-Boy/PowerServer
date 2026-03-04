@@ -179,6 +179,26 @@ def create_app(config_name=None):
     from app.api.servers import servers_bp
     app.register_blueprint(servers_bp, url_prefix='/api/v1/servers')
 
+    # Register blueprints - Email Server
+    from app.api.email import email_bp
+    app.register_blueprint(email_bp, url_prefix='/api/v1/email')
+
+    # Register blueprints - Cache Management
+    from app.api.cache import cache_bp
+    app.register_blueprint(cache_bp, url_prefix='/api/v1/cache')
+
+    # Register blueprints - Background Jobs
+    from app.api.jobs import jobs_bp
+    app.register_blueprint(jobs_bp, url_prefix='/api/v1/jobs')
+
+    # Initialize Cache Service
+    from app.services.cache_service import CacheService
+    CacheService.init_app(app)
+
+    # Register query profiler (development only)
+    from app.middleware.query_profiler import register_query_profiler
+    register_query_profiler(app)
+
     # Create database tables
     with app.app_context():
         db.create_all()
@@ -191,28 +211,43 @@ def create_app(config_name=None):
         SettingsService.initialize_defaults()
         SettingsService.migrate_legacy_roles()
 
-        # Start metrics history collection in background
-        from app.services.metrics_history_service import MetricsHistoryService
-        if not MetricsHistoryService.is_running():
-            MetricsHistoryService.start_collection(app)
+        # Add missing database indexes for performance
+        from app.utils.migration_add_indexes import migrate_indexes
+        migrate_indexes(db)
 
-        # Start auto-sync scheduler for WordPress environments
-        _start_auto_sync_scheduler(app)
+        # Initialize Celery (optional)
+        from app.celery_app import create_celery_app, is_celery_available
+        create_celery_app(app)
+
+        # Start metrics history collection in background
+        # Skip if Celery beat is handling this
+        if not is_celery_available():
+            from app.services.metrics_history_service import MetricsHistoryService
+            if not MetricsHistoryService.is_running():
+                MetricsHistoryService.start_collection(app)
+
+            # Start auto-sync scheduler for WordPress environments
+            _start_auto_sync_scheduler(app)
 
     # Serve frontend for root path
     @app.route('/')
     def serve_index():
-        return send_from_directory(app.static_folder, 'index.html')
+        index = os.path.join(app.static_folder, 'index.html') if app.static_folder else None
+        if index and os.path.isfile(index):
+            return send_from_directory(app.static_folder, 'index.html')
+        return {'message': 'ServerKit API is running', 'docs': '/api/v1/'}, 200
 
     # Catch-all route for SPA - must be after all other routes
     @app.errorhandler(404)
     def not_found(e):
-        # If it's an API request, return JSON 404
         from flask import request
         if request.path.startswith('/api/'):
             return {'error': 'Not found'}, 404
-        # Otherwise serve the SPA index.html for client-side routing
-        return send_from_directory(app.static_folder, 'index.html')
+        # Serve SPA index.html if it exists, otherwise JSON 404
+        index = os.path.join(app.static_folder, 'index.html') if app.static_folder else None
+        if index and os.path.isfile(index):
+            return send_from_directory(app.static_folder, 'index.html')
+        return {'error': 'Not found'}, 404
 
     return app
 

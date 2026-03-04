@@ -1,35 +1,59 @@
 # ============================================
 # ServerKit Docker Compose
 # ============================================
-# The backend runs directly on the host (not in Docker)
-# for full system access. Only the frontend runs in Docker.
-#
-# Architecture:
-#   - Host nginx (port 80/443) routes domains to apps
-#   - ServerKit frontend (port 8080) serves the UI
-#   - ServerKit backend (port 5000) provides the API
+# Runs both backend and frontend in Docker.
+# Note: System management features (PHP install,
+# firewall, etc.) won't work in Docker.
 #
 # Usage:
-#   1. Copy .env.example to .env and configure
-#   2. Start backend: sudo systemctl start serverkit
-#   3. Start frontend: docker compose up -d
-#   4. Configure host nginx to route your domain
+#   docker compose up --build -d
+#
+# Access:
+#   Frontend: http://localhost:3847
+#   Backend:  http://localhost:5849
 # ============================================
 
 services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: serverkit-backend
+    environment:
+      - FLASK_ENV=development
+      - SECRET_KEY=dev-secret-key-not-for-production
+      - JWT_SECRET_KEY=dev-jwt-key-not-for-production
+      - DATABASE_URL=sqlite:////app/instance/serverkit.db
+      - CORS_ORIGINS=http://localhost,http://localhost:3847,http://localhost:5173
+    ports:
+      - "5849:5000"
+    volumes:
+      - serverkit-data:/app/instance
+      - serverkit-config:/etc/serverkit
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/v1/system/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   frontend:
     build:
       context: ./frontend
       dockerfile: Dockerfile
     container_name: serverkit-frontend
     ports:
-      # Use 8080 internally - host nginx handles 80/443 and routes by domain
-      - "127.0.0.1:8080:80"
-    extra_hosts:
-      # Allows container to reach the host machine where backend runs
-      - "host.docker.internal:host-gateway"
-    volumes:
-      - ./nginx/ssl:/etc/nginx/ssl:ro
+      - "3847:80"
+    depends_on:
+      backend:
+        condition: service_healthy
     networks:
       - serverkit-network
     restart: unless-stopped
@@ -44,7 +68,94 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  redis:
+    image: redis:7-alpine
+    container_name: serverkit-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - serverkit-redis:/data
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    command: redis-server --maxmemory 256mb --maxmemory-policy allkeys-lru
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+  celery-worker:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: serverkit-celery-worker
+    command: celery -A app.celery_app:celery_app worker --loglevel=info --concurrency=2
+    environment:
+      - FLASK_ENV=development
+      - SECRET_KEY=dev-secret-key-not-for-production
+      - JWT_SECRET_KEY=dev-jwt-key-not-for-production
+      - DATABASE_URL=sqlite:////app/instance/serverkit.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+    volumes:
+      - serverkit-data:/app/instance
+      - serverkit-config:/etc/serverkit
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  celery-beat:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: serverkit-celery-beat
+    command: celery -A app.celery_app:celery_app beat --loglevel=info
+    environment:
+      - FLASK_ENV=development
+      - SECRET_KEY=dev-secret-key-not-for-production
+      - JWT_SECRET_KEY=dev-jwt-key-not-for-production
+      - DATABASE_URL=sqlite:////app/instance/serverkit.db
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/1
+    volumes:
+      - serverkit-data:/app/instance
+      - serverkit-config:/etc/serverkit
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - serverkit-network
+    restart: unless-stopped
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "5m"
+        max-file: "2"
+
 networks:
   serverkit-network:
     driver: bridge
     name: serverkit-network
+
+volumes:
+  serverkit-data:
+    name: serverkit-data
+  serverkit-config:
+    name: serverkit-config
+  serverkit-redis:
+    name: serverkit-redis
+
