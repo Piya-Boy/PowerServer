@@ -182,15 +182,15 @@ This document outlines the development roadmap for ServerKit. Features are organ
 
 ---
 
-## Phase 14: Advanced SSL Features (Planned)
+## Phase 14: Advanced SSL Features (Completed)
 
 **Priority: Medium**
 
-- [ ] Wildcard SSL certificates
-- [ ] Multi-domain certificates (SAN)
-- [ ] Custom certificate upload
-- [ ] Certificate expiry monitoring
-- [ ] Automatic renewal notifications
+- [x] Wildcard SSL certificates
+- [x] Multi-domain certificates (SAN)
+- [x] Custom certificate upload
+- [x] Certificate expiry monitoring
+- [x] Automatic renewal notifications
 
 ---
 

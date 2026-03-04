@@ -60,10 +60,47 @@ def obtain_certificate():
         domains=domains,
         email=email,
         webroot_path=data.get('webroot_path'),
-        use_nginx=data.get('use_nginx', True)
+        use_nginx=data.get('use_nginx', True),
+        cert_type=data.get('cert_type', 'standard'),
+        dns_provider=data.get('dns_provider'),
     )
 
     return jsonify(result), 201 if result['success'] else 400
+
+
+@ssl_bp.route('/certificates/upload', methods=['POST'])
+@jwt_required()
+@admin_required
+def upload_certificate():
+    """Upload a custom SSL certificate."""
+    data = request.get_json()
+
+    if not data:
+        return jsonify({'error': 'No data provided'}), 400
+
+    domain = data.get('domain')
+    certificate = data.get('certificate')
+    private_key = data.get('private_key')
+
+    if not domain or not certificate or not private_key:
+        return jsonify({'error': 'domain, certificate, and private_key are required'}), 400
+
+    result = SSLService.upload_custom_certificate(
+        domain=domain,
+        cert_content=certificate,
+        key_content=private_key,
+    )
+
+    return jsonify(result), 201 if result['success'] else 400
+
+
+@ssl_bp.route('/certificates/expiry', methods=['GET'])
+@jwt_required()
+@admin_required
+def get_expiry_status():
+    """Get expiry status for all certificates."""
+    results = SSLService.get_all_expiry_status()
+    return jsonify({'certificates': results}), 200
 
 
 @ssl_bp.route('/certificates/<domain>/renew', methods=['POST'])
@@ -89,7 +126,13 @@ def renew_all_certificates():
 @admin_required
 def revoke_certificate(domain):
     """Revoke and delete a certificate."""
-    result = SSLService.revoke_certificate(domain)
+    # Check if it's a custom certificate
+    import os
+    custom_path = os.path.join(SSLService.CUSTOM_CERTS_DIR, domain, 'fullchain.pem')
+    if os.path.isfile(custom_path):
+        result = SSLService.delete_custom_certificate(domain)
+    else:
+        result = SSLService.revoke_certificate(domain)
     return jsonify(result), 200 if result['success'] else 400
 
 
@@ -100,6 +143,28 @@ def check_certificate_expiry(domain):
     """Check if a certificate is expiring soon."""
     result = SSLService.check_expiry(domain)
     return jsonify(result), 200
+
+
+@ssl_bp.route('/monitoring', methods=['GET'])
+@jwt_required()
+@admin_required
+def get_monitoring_config():
+    """Get SSL monitoring configuration."""
+    config = SSLService.get_monitoring_config()
+    return jsonify({'config': config}), 200
+
+
+@ssl_bp.route('/monitoring', methods=['PUT'])
+@jwt_required()
+@admin_required
+def update_monitoring_config():
+    """Update SSL monitoring configuration."""
+    data = request.get_json()
+    if not data:
+        return jsonify({'error': 'No data provided'}), 400
+
+    result = SSLService.save_monitoring_config(data)
+    return jsonify(result), 200 if result['success'] else 400
 
 
 @ssl_bp.route('/auto-renewal', methods=['POST'])

@@ -72,6 +72,10 @@ def create_celery_app(flask_app=None):
                     'task': 'app.tasks.maintenance_tasks.cleanup_old_data',
                     'schedule': 86400.0,  # every day
                 },
+                'check-ssl-expiry': {
+                    'task': 'app.tasks.ssl_tasks.check_ssl_expiry',
+                    'schedule': 43200.0,  # every 12 hours
+                },
             },
         })
 

@@ -489,6 +489,28 @@ class ApiService {
         return this.request('/ssl/install-certbot', { method: 'POST' });
     }
 
+    async uploadCertificate(data) {
+        return this.request('/ssl/certificates/upload', {
+            method: 'POST',
+            body: data
+        });
+    }
+
+    async getCertificateExpiry() {
+        return this.request('/ssl/certificates/expiry');
+    }
+
+    async getSSLMonitoring() {
+        return this.request('/ssl/monitoring');
+    }
+
+    async updateSSLMonitoring(config) {
+        return this.request('/ssl/monitoring', {
+            method: 'PUT',
+            body: config
+        });
+    }
+
     // Log endpoints
     async getLogFiles() {
         return this.request('/logs');
