@@ -258,7 +258,7 @@ This document outlines the development roadmap for ServerKit. Features are organ
 
 ---
 
-## Phase 20: Marketplace & Extensions (In Progress)
+## Phase 20: Marketplace & Extensions (Completed)
 
 **Priority: Low**
 

@@ -3222,11 +3222,11 @@ class ApiService {
     // Theme endpoints
     // ========================================
     async getThemes() {
-        return this.request('/themes');
+        return this.request('/themes/');
     }
 
     async createTheme(data) {
-        return this.request('/themes', {
+        return this.request('/themes/', {
             method: 'POST',
             body: data
         });

@@ -193,6 +193,17 @@ def list_users():
 
 
 @cli.command()
+def seed_themes():
+    """Seed built-in themes into the database (10 themes). Run if themes don't appear in Settings."""
+    app = create_app()
+    with app.app_context():
+        from app.services.theme_service import ThemeService
+        ThemeService.initialize_builtin_themes()
+        count = len(ThemeService.BUILTIN_THEMES)
+        click.echo(click.style(f'Built-in themes seeded successfully ({count} themes).', fg='green'))
+
+
+@cli.command()
 def generate_keys():
     """Generate secure SECRET_KEY and JWT_SECRET_KEY."""
     secret_key = secrets.token_hex(32)
