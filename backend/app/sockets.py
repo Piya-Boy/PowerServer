@@ -29,11 +29,15 @@ pipeline_subscribers = {}  # sid -> set of project_ids
 
 
 def init_socketio(app):
-    """Initialize SocketIO with the Flask app."""
+    """Initialize SocketIO with the Flask app.
+    Uses eventlet so the dev server supports WebSockets (avoids
+    Werkzeug 'write() before start_response' on /socket.io). Production
+    uses gunicorn + gevent-websocket.
+    """
     socketio.init_app(
         app,
         cors_allowed_origins=app.config.get('CORS_ORIGINS', '*'),
-        async_mode='threading'
+        async_mode='eventlet'
     )
     return socketio
 

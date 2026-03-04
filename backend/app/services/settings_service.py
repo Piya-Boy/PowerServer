@@ -37,6 +37,16 @@ class SettingsService:
             'value': False,
             'type': 'boolean',
             'description': 'Enable developer mode for debugging tools and icon reference'
+        },
+        'marketplace_registry_url': {
+            'value': '',
+            'type': 'string',
+            'description': 'URL for the plugin marketplace registry JSON'
+        },
+        'marketplace_enabled': {
+            'value': True,
+            'type': 'boolean',
+            'description': 'Enable the plugin marketplace'
         }
     }
 

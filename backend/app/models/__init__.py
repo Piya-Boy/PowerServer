@@ -16,6 +16,9 @@ from app.models.environment_activity import EnvironmentActivity
 from app.models.promotion_job import PromotionJob
 from app.models.sanitization_profile import SanitizationProfile
 from app.models.email import EmailDomain, EmailAccount, EmailAlias, EmailForwardingRule, DNSProviderConfig
+from app.models.plugin import Plugin
+from app.models.dashboard_layout import DashboardLayout
+from app.models.custom_theme import CustomTheme
 
 __all__ = [
     'User', 'Application', 'Domain', 'EnvironmentVariable', 'EnvironmentVariableHistory',
@@ -25,4 +28,5 @@ __all__ = [
     'WordPressSite', 'DatabaseSnapshot', 'SyncJob',
     'EnvironmentActivity', 'PromotionJob', 'SanitizationProfile',
     'EmailDomain', 'EmailAccount', 'EmailAlias', 'EmailForwardingRule', 'DNSProviderConfig',
+    'Plugin', 'DashboardLayout', 'CustomTheme',
 ]

@@ -34,6 +34,9 @@ class User(db.Model):
     backup_codes = db.Column(db.Text, nullable=True)  # JSON array of hashed backup codes
     totp_confirmed_at = db.Column(db.DateTime, nullable=True)  # When 2FA was enabled
 
+    # Theme customization
+    theme_slug = db.Column(db.String(100), nullable=True)
+
     # Relationships
     applications = db.relationship('Application', backref='owner', lazy='dynamic')
 
@@ -98,6 +101,7 @@ class User(db.Model):
             'role': self.role,
             'is_active': self.is_active,
             'totp_enabled': self.totp_enabled,
+            'theme_slug': self.theme_slug,
             'created_at': self.created_at.isoformat(),
             'updated_at': self.updated_at.isoformat(),
             'last_login_at': self.last_login_at.isoformat() if self.last_login_at else None,

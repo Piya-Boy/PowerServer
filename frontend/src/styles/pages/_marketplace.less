@@ -1,0 +1,248 @@
+// ============================================
+// MARKETPLACE PAGE STYLES
+// ============================================
+
+.marketplace-page {
+    .marketplace-toolbar {
+        display: flex;
+        flex-direction: column;
+        gap: 16px;
+        margin-bottom: 24px;
+    }
+
+    .marketplace-search {
+        position: relative;
+
+        .search-icon {
+            position: absolute;
+            left: 14px;
+            top: 50%;
+            transform: translateY(-50%);
+            color: var(--text-tertiary);
+        }
+
+        input {
+            width: 100%;
+            padding: 12px 12px 12px 42px;
+            background: var(--bg-card);
+            border: 1px solid var(--border-default);
+            border-radius: 10px;
+            color: var(--text-primary);
+            font-size: 14px;
+            transition: border-color 0.2s, box-shadow 0.2s;
+
+            &:focus {
+                outline: none;
+                border-color: #818cf8;
+                box-shadow: 0 0 0 3px rgba(129, 140, 248, 0.15);
+            }
+        }
+    }
+
+    .category-pills {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+    }
+
+    .category-pill {
+        padding: 6px 16px;
+        border-radius: 20px;
+        border: 1px solid var(--border-default);
+        background: var(--bg-card);
+        color: var(--text-secondary);
+        font-size: 13px;
+        cursor: pointer;
+        transition: all 0.2s;
+
+        &:hover {
+            border-color: #818cf8;
+            color: var(--text-primary);
+        }
+
+        &.active {
+            background: #818cf8;
+            color: white;
+            border-color: #818cf8;
+        }
+    }
+
+    .marketplace-loading,
+    .marketplace-empty {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        padding: 60px 20px;
+        color: var(--text-tertiary);
+        gap: 12px;
+
+        h3 {
+            color: var(--text-primary);
+            margin: 0;
+        }
+
+        p {
+            margin: 0;
+        }
+    }
+}
+
+.plugin-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+    gap: 20px;
+}
+
+.plugin-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border-default);
+    border-radius: 14px;
+    padding: 20px;
+    transition: all 0.25s ease;
+    position: relative;
+    overflow: hidden;
+
+    &:hover {
+        border-color: var(--border-hover);
+        transform: translateY(-2px);
+        box-shadow: var(--shadow-md);
+    }
+
+    &.installed {
+        border-color: rgba(34, 197, 94, 0.3);
+    }
+
+    .plugin-card-header {
+        display: flex;
+        align-items: flex-start;
+        gap: 14px;
+        margin-bottom: 12px;
+    }
+
+    .plugin-icon {
+        font-size: 28px;
+        width: 44px;
+        height: 44px;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: var(--bg-hover);
+        border-radius: 12px;
+        flex-shrink: 0;
+    }
+
+    .plugin-meta {
+        flex: 1;
+        min-width: 0;
+    }
+
+    .plugin-name {
+        font-size: 15px;
+        font-weight: 600;
+        color: var(--text-primary);
+        display: block;
+    }
+
+    .plugin-author {
+        font-size: 12px;
+        color: var(--text-tertiary);
+    }
+
+    .plugin-description {
+        font-size: 13px;
+        color: var(--text-secondary);
+        line-height: 1.5;
+        margin: 0 0 16px;
+        display: -webkit-box;
+        -webkit-line-clamp: 3;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+    }
+
+    .plugin-card-footer {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+    }
+
+    .plugin-stats {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        font-size: 12px;
+        color: var(--text-tertiary);
+
+        span {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }
+    }
+
+    .plugin-rating {
+        color: #f59e0b;
+    }
+
+    .plugin-version {
+        background: var(--bg-hover);
+        padding: 2px 8px;
+        border-radius: 6px;
+    }
+
+    .plugin-installed-badge {
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        color: #22c55e;
+        font-size: 13px;
+        font-weight: 500;
+    }
+
+    .plugin-update-badge {
+        position: absolute;
+        top: 12px;
+        right: 12px;
+        display: flex;
+        align-items: center;
+        gap: 4px;
+        padding: 4px 10px;
+        border-radius: 8px;
+        background: rgba(245, 158, 11, 0.15);
+        color: #f59e0b;
+        font-size: 11px;
+        font-weight: 500;
+    }
+
+    .plugin-tags {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-top: 12px;
+        padding-top: 12px;
+        border-top: 1px solid var(--border-default);
+    }
+
+    .plugin-tag {
+        padding: 2px 8px;
+        border-radius: 6px;
+        background: var(--bg-hover);
+        color: var(--text-tertiary);
+        font-size: 11px;
+    }
+}
+
+// Spin animation for loader
+.spin {
+    animation: spin 1s linear infinite;
+}
+
+@keyframes spin {
+    from {
+        transform: rotate(0deg);
+    }
+
+    to {
+        transform: rotate(360deg);
+    }
+}

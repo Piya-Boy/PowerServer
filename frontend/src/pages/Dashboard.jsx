@@ -3,11 +3,15 @@ import { useNavigate } from 'react-router-dom';
 import {
     Cpu, MemoryStick, HardDrive, Activity,
     Plus, RefreshCw, Server, Zap,
-    RotateCcw, Database, Layers, Container, Globe, Code, Settings
+    RotateCcw, Database, Layers, Container, Globe, Code, Settings,
+    LayoutDashboard, Save, X, RotateCcw as ResetIcon
 } from 'lucide-react';
 import api from '../services/api';
 import { useMetrics } from '../hooks/useMetrics';
 import MetricsGraph from '../components/MetricsGraph';
+import WidgetRenderer from '../components/widgets/WidgetRenderer';
+import WidgetConfigModal from '../components/widgets/WidgetConfigModal';
+import AddWidgetPanel from '../components/widgets/AddWidgetPanel';
 
 // Refresh interval options in seconds
 const REFRESH_OPTIONS = [
@@ -36,6 +40,14 @@ const Dashboard = () => {
     const lastServerUptime = React.useRef(null);
     const lastServerTime = React.useRef(null);
     const syncedAt = React.useRef(null);
+
+    // Widget system state
+    const [editMode, setEditMode] = useState(false);
+    const [widgetLayout, setWidgetLayout] = useState([]);
+    const [availableWidgets, setAvailableWidgets] = useState([]);
+    const [showAddPanel, setShowAddPanel] = useState(false);
+    const [configWidget, setConfigWidget] = useState(null);
+    const [savingLayout, setSavingLayout] = useState(false);
 
     // Sync local counters when server data arrives
     useEffect(() => {
@@ -78,9 +90,10 @@ const Dashboard = () => {
         return () => clearInterval(tick);
     }, [localUptime !== null, localTime !== null]);
 
-    // Load initial data
+    // Load initial data and saved widget layout (so saved widgets show after load/refresh)
     useEffect(() => {
         loadData();
+        loadWidgetLayout();
     }, []);
 
     // Polling fallback when WebSocket is not connected
@@ -124,6 +137,68 @@ const Dashboard = () => {
         } finally {
             setLoading(false);
         }
+    }
+
+    // Widget layout management
+    async function loadWidgetLayout() {
+        try {
+            const [layoutData, widgetsData] = await Promise.all([
+                api.getDashboardLayout(),
+                api.getDashboardWidgets(),
+            ]);
+            setWidgetLayout(layoutData.layout || []);
+            setAvailableWidgets(widgetsData.widgets || []);
+        } catch {
+            // Widget system not available, keep defaults
+        }
+    }
+
+    async function saveWidgetLayout() {
+        setSavingLayout(true);
+        try {
+            await api.saveDashboardLayout(widgetLayout);
+            setEditMode(false);
+        } catch (err) {
+            console.error('Failed to save layout:', err);
+        } finally {
+            setSavingLayout(false);
+        }
+    }
+
+    async function resetWidgetLayout() {
+        try {
+            const data = await api.resetDashboardLayout();
+            setWidgetLayout(data.layout || []);
+        } catch (err) {
+            console.error('Failed to reset layout:', err);
+        }
+    }
+
+    function addWidget(widget) {
+        const newItem = {
+            widget_id: widget.id,
+            x: 0,
+            y: widgetLayout.length,
+            w: widget.default_w || 2,
+            h: widget.default_h || 1,
+            config: {},
+        };
+        setWidgetLayout(prev => [...prev, newItem]);
+    }
+
+    function removeWidget(widgetId) {
+        setWidgetLayout(prev => prev.filter(item => item.widget_id !== widgetId));
+    }
+
+    function updateWidgetConfig(widgetId, newConfig) {
+        setWidgetLayout(prev => prev.map(item =>
+            item.widget_id === widgetId ? { ...item, config: newConfig } : item
+        ));
+    }
+
+    function enterEditMode() {
+        loadWidgetLayout();
+        setEditMode(true);
     }
 
     // Helper to format uptime from seconds
@@ -213,10 +288,90 @@ const Dashboard = () => {
                             ))}
                         </select>
                     </div>
+                    <div className="top-bar-controls">
+                        {!editMode ? (
+                            <button className="btn btn-sm btn-secondary" onClick={enterEditMode} title="Edit Dashboard">
+                                <LayoutDashboard size={14} /> Customize
+                            </button>
+                        ) : (
+                            <div className="edit-toolbar-actions">
+                                <button className="btn btn-sm btn-secondary" onClick={() => setShowAddPanel(!showAddPanel)}>
+                                    <Plus size={14} /> Add Widget
+                                </button>
+                                <button className="btn btn-sm btn-secondary" onClick={resetWidgetLayout}>
+                                    <RotateCcw size={14} /> Reset
+                                </button>
+                                <button className="btn btn-sm btn-secondary" onClick={() => setEditMode(false)}>
+                                    <X size={14} /> Cancel
+                                </button>
+                                <button className="btn btn-sm btn-primary" onClick={saveWidgetLayout} disabled={savingLayout}>
+                                    <Save size={14} /> {savingLayout ? 'Saving...' : 'Save'}
+                                </button>
+                            </div>
+                        )}
+                    </div>
                 </div>
             </div>
 
-            {/* Grid Container */}
+            {/* Add Widget Panel (shown in edit mode) */}
+            {editMode && showAddPanel && (
+                <AddWidgetPanel
+                    availableWidgets={availableWidgets}
+                    currentLayout={widgetLayout}
+                    onAdd={(widget) => { addWidget(widget); setShowAddPanel(false); }}
+                    onClose={() => setShowAddPanel(false)}
+                />
+            )}
+
+            {/* Custom Widgets Grid: edit mode (with configure/remove) */}
+            {editMode && widgetLayout.length > 0 && (
+                <div className="widget-grid">
+                    {widgetLayout.map(item => {
+                        const widget = availableWidgets.find(w => w.id === item.widget_id);
+                        if (!widget) return null;
+                        return (
+                            <WidgetRenderer
+                                key={item.widget_id}
+                                widget={widget}
+                                config={item.config}
+                                editMode={true}
+                                onConfigure={(w) => setConfigWidget({ widget: w, config: item.config })}
+                                onRemove={removeWidget}
+                            />
+                        );
+                    })}
+                </div>
+            )}
+
+            {/* Saved widgets in view mode (shown after Save / on page load) */}
+            {!editMode && widgetLayout.length > 0 && (
+                <div className="widget-grid">
+                    {widgetLayout.map(item => {
+                        const widget = availableWidgets.find(w => w.id === item.widget_id);
+                        if (!widget) return null;
+                        return (
+                            <WidgetRenderer
+                                key={item.widget_id}
+                                widget={widget}
+                                config={item.config}
+                                editMode={false}
+                            />
+                        );
+                    })}
+                </div>
+            )}
+
+            {/* Widget Config Modal */}
+            {configWidget && (
+                <WidgetConfigModal
+                    widget={configWidget.widget}
+                    config={configWidget.config}
+                    onSave={updateWidgetConfig}
+                    onClose={() => setConfigWidget(null)}
+                />
+            )}
+
+            {/* Grid Container (default view) */}
             <div className="grid-container">
                 {/* Metric Tiles */}
                 <div className="metric-tile">

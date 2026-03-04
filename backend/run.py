@@ -22,14 +22,15 @@ if __name__ == '__main__':
         print("  gunicorn -k geventwebsocket.gunicorn.workers.GeventWebSocketWorker -w 1 run:app", file=sys.stderr)
         sys.exit(1)
 
-    # Use SocketIO to run the app (supports WebSocket) - only in development
-    # use_reloader with stat polling for WSL compatibility
+    # Use SocketIO to run the app (supports WebSocket) - only in development.
+    # eventlet server is used when async_mode='eventlet' (see sockets.py), so
+    # WebSocket upgrades work. Note: reloader_type='stat' cannot be passed here
+    # as Flask-SocketIO leaks unknown kwargs to eventlet.wsgi.server() which rejects them.
     socketio.run(
         app,
         host='0.0.0.0',
         port=port,
         debug=debug,
-        allow_unsafe_werkzeug=True,
         use_reloader=True,
-        reloader_type='stat'  # Use polling instead of inotify (for WSL)
+        allow_unsafe_werkzeug=True
     )

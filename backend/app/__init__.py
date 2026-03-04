@@ -203,6 +203,22 @@ def create_app(config_name=None):
     from app.api.push import push_bp
     app.register_blueprint(push_bp, url_prefix='/api/v1/push')
 
+    # Register blueprints - Plugins & Extensions
+    from app.api.plugins import plugins_bp
+    app.register_blueprint(plugins_bp, url_prefix='/api/v1/plugins')
+
+    # Register blueprints - Marketplace
+    from app.api.marketplace import marketplace_bp
+    app.register_blueprint(marketplace_bp, url_prefix='/api/v1/marketplace')
+
+    # Register blueprints - Dashboard Widgets
+    from app.api.dashboard import dashboard_bp
+    app.register_blueprint(dashboard_bp, url_prefix='/api/v1/dashboard')
+
+    # Register blueprints - Themes
+    from app.api.themes import themes_bp
+    app.register_blueprint(themes_bp, url_prefix='/api/v1/themes')
+
     # Create database tables
     with app.app_context():
         db.create_all()
@@ -214,6 +230,14 @@ def create_app(config_name=None):
         from app.services.settings_service import SettingsService
         SettingsService.initialize_defaults()
         SettingsService.migrate_legacy_roles()
+
+        # Initialize built-in themes
+        from app.services.theme_service import ThemeService
+        ThemeService.initialize_builtin_themes()
+
+        # Load enabled plugins
+        from app.services.plugin_service import PluginService
+        PluginService.load_enabled_plugins(app)
 
         # Add missing database indexes for performance
         from app.utils.migration_add_indexes import migrate_indexes
@@ -295,6 +319,8 @@ def _auto_migrate_columns(app):
         ('applications', 'environment_type', "VARCHAR(20) DEFAULT 'standalone'"),
         ('applications', 'linked_app_id', 'INTEGER'),
         ('applications', 'shared_config', 'TEXT'),
+        # users table
+        ('users', 'theme_slug', 'VARCHAR(100)'),
     ]
 
     try:

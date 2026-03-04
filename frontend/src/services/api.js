@@ -3119,6 +3119,144 @@ class ApiService {
     async getScheduledJobs() {
         return this.request('/jobs/scheduled');
     }
+
+    // ========================================
+    // Plugin Management endpoints
+    // ========================================
+    async getPlugins() {
+        return this.request('/plugins');
+    }
+
+    async discoverPlugins() {
+        return this.request('/plugins/discover');
+    }
+
+    async installPlugin(slug) {
+        return this.request(`/plugins/${slug}/install`, { method: 'POST' });
+    }
+
+    async enablePlugin(slug) {
+        return this.request(`/plugins/${slug}/enable`, { method: 'POST' });
+    }
+
+    async disablePlugin(slug) {
+        return this.request(`/plugins/${slug}/disable`, { method: 'POST' });
+    }
+
+    async uninstallPlugin(slug) {
+        return this.request(`/plugins/${slug}`, { method: 'DELETE' });
+    }
+
+    async getPluginSettings(slug) {
+        return this.request(`/plugins/${slug}/settings`);
+    }
+
+    async updatePluginSettings(slug, data) {
+        return this.request(`/plugins/${slug}/settings`, {
+            method: 'PUT',
+            body: data
+        });
+    }
+
+    async getPluginWidgets() {
+        return this.request('/plugins/widgets');
+    }
+
+    // ========================================
+    // Marketplace endpoints
+    // ========================================
+    async getMarketplace() {
+        return this.request('/marketplace');
+    }
+
+    async searchMarketplace(q = '', category = '') {
+        const params = new URLSearchParams();
+        if (q) params.append('q', q);
+        if (category) params.append('category', category);
+        return this.request(`/marketplace/search?${params}`);
+    }
+
+    async getMarketplaceCategories() {
+        return this.request('/marketplace/categories');
+    }
+
+    async getMarketplacePlugin(slug) {
+        return this.request(`/marketplace/${slug}`);
+    }
+
+    async installFromMarketplace(slug) {
+        return this.request(`/marketplace/${slug}/install`, { method: 'POST' });
+    }
+
+    async checkMarketplaceUpdates() {
+        return this.request('/marketplace/updates');
+    }
+
+    async refreshMarketplace() {
+        return this.request('/marketplace/refresh', { method: 'POST' });
+    }
+
+    // ========================================
+    // Dashboard Widget endpoints
+    // ========================================
+    async getDashboardWidgets() {
+        return this.request('/dashboard/widgets');
+    }
+
+    async getDashboardLayout() {
+        return this.request('/dashboard/layout');
+    }
+
+    async saveDashboardLayout(layout) {
+        return this.request('/dashboard/layout', {
+            method: 'PUT',
+            body: { layout }
+        });
+    }
+
+    async resetDashboardLayout() {
+        return this.request('/dashboard/layout/reset', { method: 'POST' });
+    }
+
+    // ========================================
+    // Theme endpoints
+    // ========================================
+    async getThemes() {
+        return this.request('/themes');
+    }
+
+    async createTheme(data) {
+        return this.request('/themes', {
+            method: 'POST',
+            body: data
+        });
+    }
+
+    async getTheme(slug) {
+        return this.request(`/themes/${slug}`);
+    }
+
+    async updateTheme(slug, data) {
+        return this.request(`/themes/${slug}`, {
+            method: 'PUT',
+            body: data
+        });
+    }
+
+    async deleteTheme(slug) {
+        return this.request(`/themes/${slug}`, { method: 'DELETE' });
+    }
+
+    async getActiveTheme() {
+        return this.request('/themes/active');
+    }
+
+    async setActiveTheme(slug) {
+        return this.request('/themes/active', {
+            method: 'PUT',
+            body: { slug }
+        });
+    }
 }
 
 export const api = new ApiService();

@@ -40,6 +40,8 @@ const WordPressProject = React.lazy(() => import('./pages/WordPressProject'));
 const SSLCertificates = React.lazy(() => import('./pages/SSLCertificates'));
 const Email = React.lazy(() => import('./pages/Email'));
 const Performance = React.lazy(() => import('./pages/Performance'));
+const Marketplace = React.lazy(() => import('./pages/Marketplace'));
+const PluginManager = React.lazy(() => import('./pages/PluginManager'));
 
 // Page title mapping
 const PAGE_TITLES = {
@@ -69,6 +71,8 @@ const PAGE_TITLES = {
     '/terminal': 'Terminal',
     '/performance': 'Performance',
     '/settings': 'Settings',
+    '/marketplace': 'Marketplace',
+    '/plugins': 'Plugins',
 };
 
 function PageTitleUpdater() {
@@ -195,6 +199,8 @@ function AppRoutes() {
                     <Route path="terminal" element={<Terminal />} />
                     <Route path="performance" element={<Performance />} />
                     <Route path="settings" element={<Settings />} />
+                    <Route path="marketplace" element={<Marketplace />} />
+                    <Route path="plugins" element={<PluginManager />} />
                 </Route>
             </Routes>
         </Suspense>
