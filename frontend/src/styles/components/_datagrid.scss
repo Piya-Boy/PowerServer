@@ -1,0 +1,1186 @@
+// ============================================================
+// DataGrid — the "table is the page" list surface.
+// components/ds/grid/*. Ported from the Domains design mock.
+//
+// The grid is NOT a <table>: the header and every row are separate CSS grids
+// that align because they all read `--sk-grid-tpl`, injected per render from
+// the visible column list. That is what makes show/hide and move-left/right a
+// pure data change with no <colgroup> to keep in sync.
+// ============================================================
+
+// ---------------------------------------------------------------- column menu
+// The "⋮" trigger. Shared by <DataGrid> (CSS grid) and <DataTable> (a real
+// <table>), so it is defined once, standalone, and positioned by whichever
+// header cell hosts it. Three stacked dots drawn with box-shadow rather than
+// an icon: it stays crisp at 3px and needs no SVG per header cell.
+.sk-colmenu-btn {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    // Sized to the 24px lane the header reserves for it, not a toolbar
+    // control: it is a hover affordance inside a 32px header cell.
+    width: 20px;
+    height: 20px; // geometry: header-cell ⋮ affordance sized to its reserved lane
+    display: grid;
+    place-items: center;
+    border: none;
+    border-radius: $radius-control;
+    background: transparent;
+    color: var(--text-ghost);
+    cursor: pointer;
+    opacity: 0;
+    transition: 0.12s;
+
+    &:hover { background: var(--surface-3); color: var(--text); }
+    &:focus-visible { opacity: 1; outline: 2px solid var(--accent-dim); outline-offset: -2px; }
+    &[data-state='open'] { opacity: 1; background: var(--surface-3); color: var(--text); }
+
+    &__dots {
+        width: 3px;
+        height: 3px;
+        border-radius: 50%;
+        background: currentcolor;
+        box-shadow: 0 -5px 0 currentcolor, 0 5px 0 currentcolor; // geometry: draws the ⋮ dots, not a shadow
+    }
+}
+
+// ---------------------------------------------------------------- view bar
+.sk-viewbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: $space-4;
+    margin-bottom: $space-4;
+
+    // The table's own chrome (search, filter, "⋮") sits on the SAME line as the
+    // view name. It used to go in a ListToolbar underneath, which on a page
+    // with nothing else to put there rendered a 32px-tall empty bar holding two
+    // right-aligned icons — one row of chrome pretending to be two.
+    &__actions {
+        display: flex;
+        align-items: center;
+        // No wrap: the search shrinks, so an icon button is never orphaned. When
+        // the bar itself wraps, this group takes its own row, icons together.
+        flex-wrap: nowrap;
+        flex: 0 1 auto;
+        min-width: 0;
+        gap: $space-2;
+        margin-inline-start: auto;
+
+        > * { flex-shrink: 0; }
+    }
+
+    // Amber, not red: unsaved tweaks are a state, not an error.
+    &__dirty {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        padding: $space-1 $space-tight $space-1 $space-3;
+        border: 1px solid rgba(245, 185, 69, 0.28);
+        background: rgba(245, 185, 69, 0.07);
+        border-radius: $radius-card;
+        font-size: $text-xs;
+        color: var(--amber);
+        white-space: nowrap;
+
+        button {
+            display: inline-flex;
+            align-items: center;
+            gap: $space-1;
+            font-size: $text-xs;
+            font-weight: $font-weight-medium;
+            padding: $space-1 $space-2;
+            border: none;
+            border-radius: $radius-control;
+            background: transparent;
+            color: var(--text-dim);
+            cursor: pointer;
+
+            &:hover { background: var(--surface-3); color: var(--text); }
+
+            &.is-primary {
+                background: var(--amber);
+                color: #20180a;
+                font-weight: $font-weight-semibold;
+
+                &:hover { background: #ffc75c; }
+            }
+        }
+    }
+}
+
+.sk-viewpick {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    padding: $space-tight $space-3 $space-tight $space-1;
+    border: none;
+    border-radius: $radius-card;
+    background: transparent;
+    color: var(--text);
+    cursor: pointer;
+    transition: background 0.13s;
+
+    &:hover,
+    &.is-open { background: var(--surface-2); }
+
+    &__title {
+        font-size: $text-lg;
+        font-weight: $font-weight-semibold;
+        letter-spacing: -0.02em;
+    }
+
+    &__ast {
+        color: var(--amber);
+        font-size: $text-lg;
+        margin-left: -4px;
+    }
+
+    svg { color: var(--text-faint); }
+
+    &__menu { width: 19rem; }
+
+    &__row {
+        display: flex;
+        align-items: center;
+        border-radius: $radius-card;
+
+        &:hover { background: var(--surface-3); }
+        &.is-on { background: var(--accent-bg); }
+        &.is-on .sk-viewpick__nm { color: var(--accent-bright); }
+    }
+
+    &__rowmain {
+        flex: 1;
+        min-width: 0;
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        padding: $space-2 $space-2;
+        border: none;
+        background: transparent;
+        font-size: $text-sm;
+        color: var(--text-dim);
+        text-align: left;
+        cursor: pointer;
+    }
+
+    &__dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex-shrink: 0;
+        background: var(--accent);
+
+        &[data-builtin='true'] { background: var(--text-ghost); }
+    }
+
+    &__nm {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    &__star { color: var(--amber); flex-shrink: 0; }
+
+    &__n {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+    }
+
+    &__cog {
+        opacity: 0;
+        display: grid;
+        place-items: center;
+        width: $control-sm;
+        height: $control-sm;
+        margin-right: $space-tight;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        color: var(--text-ghost);
+        cursor: pointer;
+        transition: 0.12s;
+
+        &:hover { color: var(--text); background: var(--surface-2); }
+    }
+
+    &__row:hover &__cog,
+    &__row:focus-within &__cog,
+    &__row.is-on &__cog { opacity: 1; }
+}
+
+// ---------------------------------------------------------------- toolbar bits
+.sk-gridicon {
+    position: relative;
+    width: $control-md;
+    height: $control-md;
+    display: grid;
+    place-items: center;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    border-radius: $radius-control;
+    color: var(--text-dim);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: 0.13s;
+
+    &:hover {
+        border-color: var(--border-strong);
+        color: var(--text);
+        background: var(--surface-3);
+    }
+
+    &.is-on {
+        border-color: var(--accent-dim);
+        @include status-variant(var(--accent-bright), var(--accent-bg));
+    }
+
+    &__count {
+        position: absolute;
+        top: -6px;
+        right: -6px;
+        font-size: $text-xs;
+        background: var(--accent);
+        color: #fff;
+        border: 2px solid var(--bg-body);
+        border-radius: $radius-full; // counter bubble: 16px round
+        min-width: 16px;
+        height: 16px;
+        padding: 0 $space-1;
+        display: grid;
+        place-items: center;
+    }
+}
+
+// ---------------------------------------------------------------- filter chips
+.sk-gridchips {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: $space-2;
+    margin-bottom: $space-3;
+
+    &__clear {
+        font-size: $text-xs;
+        color: var(--text-faint);
+        height: $control-sm;
+        padding: 0 $space-2;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        cursor: pointer;
+
+        &:hover { background: var(--surface-2); color: var(--text); }
+    }
+}
+
+.sk-gridchip {
+    display: inline-flex;
+    align-items: center;
+    gap: $space-2;
+    height: $control-sm;
+    padding: 0 $space-tight 0 $space-3;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    border-radius: $radius-control;
+    font-size: $text-sm;
+    color: var(--text);
+    max-width: 360px;
+    white-space: nowrap;
+
+    &:hover { border-color: var(--border-strong); }
+
+    &__k {
+        font-size: $text-xs;
+        color: var(--text-faint);
+    }
+
+    &__op { color: var(--text-faint); font-size: $text-xs; }
+
+    &__v { overflow: hidden; text-overflow: ellipsis; }
+
+    &__x {
+        width: 18px;
+        height: 18px;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        display: grid;
+        place-items: center;
+        color: var(--text-ghost);
+        cursor: pointer;
+
+        &:hover { background: var(--surface-3); color: var(--red); }
+    }
+
+    &--match {
+        background: var(--accent-bg-soft);
+        border-color: var(--accent-dim);
+        color: var(--accent-bright);
+        font-size: $text-xs;
+        padding: 0 $space-3;
+        cursor: pointer;
+    }
+}
+
+// ---------------------------------------------------------------- bulk bar
+// The inline `.sk-gridbulk` bar lived here. GridBulkBar renders the floating
+// `.sk-bulkbar` pill now (see _design-system.scss) so a selection looks and
+// behaves the same on every table instead of being inline-at-the-top on some
+// pages and floating-at-the-bottom on others.
+// ---------------------------------------------------------------- the grid
+.sk-grid {
+    border: 1px solid var(--border-soft);
+    border-radius: $radius-card;
+    background: var(--surface);
+    position: relative;
+
+    &__head,
+    &__row {
+        display: grid;
+        grid-template-columns: var(--sk-grid-tpl);
+        align-items: center;
+    }
+
+    &__head {
+        position: sticky;
+        top: 0;
+        z-index: 6;
+        min-height: $control-md; // table header spec: 32
+        border-bottom: 1px solid var(--border);
+        // Unfilled like .sk-dtable; the surface only backs the sticky header.
+        background: var(--surface);
+        border-radius: $radius-card $radius-card 0 0;
+    }
+
+    &__th {
+        position: relative;
+        display: flex;
+        align-items: center;
+        gap: $space-tight;
+        // 24px of end padding is the reserved lane for the "⋮" button, so the
+        // label never reflows when it appears on hover. Header row: 32 tall
+        // (min-height on __head).
+        padding: 0 $space-6 0 $space-3;
+
+        &:first-child { padding-inline-start: $space-4; }
+        font-size: $text-xs;
+        font-weight: $font-weight-medium;
+        color: var(--text-faint);
+        user-select: none;
+        min-width: 0;
+
+        &.is-sortable { cursor: pointer; }
+        &.is-sortable:hover { color: var(--text-dim); }
+        &.is-sorted { color: var(--accent-bright); }
+        &.is-filtered { color: var(--accent-bright); }
+        &.is-num { justify-content: flex-end; }
+    }
+
+    &__thlabel {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    &__tharrow {
+        display: grid;
+        place-items: center;
+        color: var(--accent-bright);
+    }
+
+    &__th:hover .sk-colmenu-btn { opacity: 1; }
+    &__th.is-filtered .sk-colmenu-btn { opacity: 1; color: var(--accent-bright); }
+
+    // ---- rows ----
+    // Rows: min 40; two-line identity cells grow past it.
+    &__row {
+        min-height: $control-lg;
+        border-bottom: 1px solid var(--border-soft);
+        transition: background 0.12s;
+
+        &:last-child { border-bottom: none; }
+
+        &.is-clickable { cursor: pointer; }
+        &.is-clickable:focus-visible { outline: 2px solid var(--accent-dim); outline-offset: -2px; }
+        &:hover { background: var(--surface-2); }
+        &.is-picked { background: var(--accent-bg-soft); }
+        &.is-picked:hover { background: var(--accent-bg); }
+    }
+
+    &__td {
+        padding: $space-2 $space-3;
+        min-width: 0;
+
+        &:first-child { padding-inline-start: $space-4; }
+        &:last-child { padding-inline-end: $space-4; }
+        font-size: $text-sm;
+        overflow: hidden;
+
+        // inset: the cell clips an outer ring
+        :is(a, button, [role='button'], [tabindex]):focus-visible { outline-offset: -2px; }
+
+        &.is-num {
+            text-align: right;
+            font-size: $text-xs;
+        }
+    }
+
+    // ---- first-column identity cell ----
+    &__name {
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        min-width: 0;
+    }
+
+    // A bare leading glyph, like the sidebar's: no tile, border or hover tint
+    // — a boxed icon repeated down every row is noise, not identity.
+    &__avatar {
+        flex-shrink: 0;
+        display: grid;
+        place-items: center;
+        color: var(--text-faint);
+
+        svg { width: 16px; height: 16px; } // geometry: icon size
+    }
+
+    &__nameinner { min-width: 0; }
+
+    &__nm {
+        font-size: $text-sm;
+        font-weight: $font-weight-semibold;
+        color: var(--text);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    &__sub {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        margin-top: $space-hair;
+        font-size: $text-xs;
+        color: var(--text-ghost);
+        white-space: nowrap;
+        overflow: hidden;
+
+        b { font-weight: $font-weight-medium; color: var(--text-faint); margin-right: 4px; }
+    }
+
+    &__subitem {
+        display: inline-flex;
+        align-items: center;
+
+        i {
+            width: 3px;
+            height: 3px;
+            border-radius: 50%;
+            background: var(--border-strong);
+            flex-shrink: 0;
+            margin-right: $space-2;
+        }
+    }
+
+    // ---- selection ----
+    &__check {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding-left: $space-3 !important;
+        padding-right: 0 !important;
+        cursor: pointer;
+    }
+
+    &__box {
+        width: 16px;
+        height: 16px;
+        border-radius: $radius-control;
+        border: 1.5px solid var(--border-strong);
+        display: grid;
+        place-items: center;
+        color: transparent;
+        background: var(--surface);
+        transition: 0.12s;
+
+        &.is-on { background: var(--accent); border-color: var(--accent); color: #fff; }
+        &.is-part { background: var(--surface-3); border-color: var(--accent-dim); color: var(--accent-bright); }
+    }
+
+    &__row:hover &__box { border-color: var(--text-ghost); }
+
+    // ---- row-end quick actions ----
+    &__rowend {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: $space-hair;
+        padding-right: $space-3 !important;
+
+        button {
+            width: $control-sm;
+            height: $control-sm;
+            border: none;
+            border-radius: $radius-control;
+            background: transparent;
+            display: grid;
+            place-items: center;
+            color: var(--text-ghost);
+            cursor: pointer;
+            opacity: 0;
+            transition: 0.12s;
+
+            &:hover { background: var(--surface-3); color: var(--accent-bright); }
+        }
+    }
+
+    &__row:hover &__rowend button,
+    &__row:focus-within &__rowend button { opacity: 1; }
+
+    // ---- group headers ----
+    &__group {
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        width: 100%;
+        padding: $space-2 $space-4;
+        border: none;
+        border-top: 1px solid var(--border-soft);
+        background: var(--surface-0);
+        font-size: $text-xs;
+        color: var(--text-faint);
+        cursor: pointer;
+        position: sticky;
+        top: calc(#{$control-md} + 1px); // sits under the sticky header (32 + border), never over it
+        z-index: 2;
+
+        &:hover { color: var(--text); }
+
+        i { flex: 1; height: 1px; background: var(--border-soft); }
+    }
+
+    &__groupcount { color: var(--text-ghost); }
+
+    &__empty { padding: $space-12 $space-5; text-align: center; }
+
+    // ---- density ----
+    &--compact {
+        // Compact rows: min 32.
+        .sk-grid__row { min-height: $control-md; }
+        .sk-grid__td { padding-block: $space-1; }
+        .sk-grid__sub { display: none; }
+        .sk-grid__avatar { width: 22px; height: 22px; border-radius: $radius-control; }
+    }
+}
+
+// ---------------------------------------------------------------- footer
+.sk-gridfoot {
+    display: flex;
+    align-items: center;
+    gap: $space-4;
+    padding: $space-3 $space-4;
+    border-top: 1px solid var(--border-soft);
+    font-size: $text-xs;
+    color: var(--text-ghost);
+    flex-wrap: wrap;
+
+    &__sp { flex: 1; }
+}
+
+.sk-gridpager {
+    display: flex;
+    align-items: center;
+    gap: $space-tight;
+
+    &__label {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+    }
+
+    // The shared compact Select trigger, sized down to the pager's mono scale.
+    &__sel.ui-select-trigger {
+        height: $control-sm;
+        margin-right: $space-tight;
+        border-radius: $radius-control;
+        font-size: $text-xs;
+        color: var(--text-dim);
+    }
+
+    // Page arrows only: the rows-per-page trigger is a <button> too.
+    > button:not(.ui-select-trigger) {
+        width: $control-sm;
+        height: $control-sm;
+        display: grid;
+        place-items: center;
+        border-radius: $radius-control;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text-dim);
+        cursor: pointer;
+        transition: 0.12s;
+
+        &:hover:not(:disabled) {
+            border-color: var(--border-strong);
+            color: var(--text);
+            background: var(--surface-3);
+        }
+
+        &:disabled { opacity: 0.32; cursor: default; }
+    }
+
+    &__pos {
+        font-size: $text-xs;
+        color: var(--text-dim);
+        padding: 0 $space-1;
+        min-width: 44px;
+        text-align: center;
+    }
+}
+
+// ---------------------------------------------------------------- menus
+// Rendered inside the shared .ui-popover-panel surface (Radix portal + collision
+// flipping), so these rules own spacing only — never position.
+.sk-gridmenu {
+    width: auto;
+    min-width: 15.5rem;
+    max-width: 20rem;
+    padding: $space-2;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+
+    &__head {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+        padding: $space-tight $space-2 $space-2;
+    }
+
+    &__note {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+        padding: $space-hair $space-2 $space-2;
+        line-height: 1.45;
+    }
+
+    &__sep {
+        height: 1px;
+        background: var(--border-soft);
+        margin: $space-tight $space-1;
+    }
+
+    &__opt {
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        width: 100%;
+        min-height: $control-md;
+        padding: $space-1 $space-2;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        font-size: $text-sm;
+        font-family: inherit;
+        color: var(--text-dim);
+        text-align: left;
+        cursor: pointer;
+        transition: 0.11s;
+
+        &:hover:not(:disabled) { background: var(--surface-3); color: var(--text); }
+        &.is-on { color: var(--text); }
+        &.is-danger { color: var(--red); }
+        &.is-danger:hover:not(:disabled) { @include status-variant(var(--red), var(--red-bg)); }
+        &:disabled { opacity: 0.4; cursor: default; }
+
+        svg { flex-shrink: 0; }
+    }
+
+    // The check-in-the-option pattern: a toggle reads as a list row, not a form
+    // control, so multi-select filters stay scannable at a glance.
+    &__box {
+        width: 15px;
+        height: 15px;
+        border-radius: $radius-badge;
+        border: 1.5px solid var(--border-strong);
+        display: grid;
+        place-items: center;
+        flex-shrink: 0;
+        color: transparent;
+    }
+
+    &__opt.is-on &__box {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+    }
+
+    &__cap { text-transform: capitalize; }
+
+    &__rest {
+        margin-left: auto;
+        font-size: $text-xs;
+        color: var(--text-ghost);
+    }
+
+    &__scroll { max-height: 212px; overflow-y: auto; }
+
+    &__mini {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        height: $control-md;
+        padding: 0 $space-2;
+        border: 1px solid var(--border);
+        background: var(--surface-3);
+        border-radius: $radius-control;
+        margin: $space-hair $space-1 $space-tight;
+
+        svg { color: var(--text-ghost); flex-shrink: 0; }
+
+        input {
+            width: 100%;
+            min-width: 0;
+            background: none;
+            border: none;
+            color: var(--text);
+            font-size: $text-sm;
+        }
+
+        input::placeholder { color: var(--text-ghost); font-family: var(--sans); }
+    }
+
+    // Filter operator: the shared compact Select, stretched to the menu width.
+    // Block-level flex fills the row both in the menu's flex column and in
+    // the plain-block `__scroll` list.
+    &__op.ui-select-trigger {
+        display: flex;
+        margin: $space-hair $space-1 $space-tight;
+        font-size: $text-sm;
+    }
+
+    &__quick {
+        display: flex;
+        flex-wrap: wrap;
+        gap: $space-tight;
+        padding: $space-hair $space-1 $space-tight;
+
+        button {
+            height: $control-sm;
+            padding: 0 $space-2;
+            border-radius: $radius-control;
+            border: 1px solid var(--border);
+            background: var(--surface-3);
+            font-size: $text-xs;
+            color: var(--text-dim);
+            cursor: pointer;
+
+            &:hover { border-color: var(--accent-dim); color: var(--accent-bright); }
+        }
+    }
+
+    &__foot {
+        display: flex;
+        gap: $space-tight;
+        padding: $space-tight $space-1 0;
+        margin-top: $space-1;
+        border-top: 1px solid var(--border-soft);
+
+        button {
+            flex: 1;
+            height: $control-md;
+            padding: 0 $space-2;
+            border: none;
+            border-radius: $radius-control;
+            font-size: $text-xs;
+            font-weight: $font-weight-medium;
+            font-family: inherit;
+            color: var(--text-dim);
+            background: var(--surface-3);
+            cursor: pointer;
+
+            &:hover:not(:disabled) { color: var(--text); background: var(--border); }
+            &:disabled { opacity: 0.45; cursor: default; }
+
+            &.is-primary { background: var(--accent); color: #fff; }
+            &.is-primary:hover:not(:disabled) { background: var(--accent-bright); }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drawer
+.sk-griddrawer {
+    // ds/Drawer hands children to .sk-drawer__body, which is a plain scrolling
+    // block. This drawer owns three regions of its own (tab strip, scroll area,
+    // pinned footer), so the slot has to become the flex column and give the
+    // scroll to __body — otherwise the footer floats directly under the last
+    // control with dead space beneath it.
+    .sk-drawer__body {
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        padding: 0;
+    }
+
+    // The pane switch is the drawer's header. The right padding keeps it clear
+    // of the sheet's close button, which sits in the same corner.
+    &__head {
+        display: flex;
+        align-items: center;
+        padding: $space-4 calc(#{$space-4} + #{$control-sm} + #{$space-3}) $space-4 $space-4;
+        border-bottom: 1px solid var(--border);
+        flex-shrink: 0;
+    }
+
+    &__switch button {
+        display: inline-flex;
+        align-items: center;
+        gap: $space-2;
+        font-size: $text-sm;
+    }
+
+    // Count beside a pane's name: active conditions, or shown/total fields.
+    &__n {
+        padding: 0 $space-tight;
+        border-radius: $radius-control;
+        background: var(--surface-2);
+        color: var(--text-dim);
+        font-size: $text-xs;
+        font-variant-numeric: tabular-nums;
+    }
+
+    &__body { flex: 1; overflow-y: auto; }
+
+    &__foot {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        padding: $space-3 $space-5;
+        border-top: 1px solid var(--border);
+        background: var(--surface-0);
+        flex-shrink: 0;
+    }
+
+    // How many rows the current conditions leave.
+    &__count {
+        font-size: $text-sm;
+        color: var(--text-dim);
+        font-variant-numeric: tabular-nums;
+    }
+
+    &__sp { flex: 1; }
+}
+
+// Field search at the top of the Fields pane.
+.sk-gridfind {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    margin: $space-4 $space-5 0;
+    padding: 0 $space-3;
+    height: $control-md;
+    border: 1px solid var(--border);
+    border-radius: $radius-control;
+    background: var(--surface-2);
+    color: var(--text-ghost);
+
+    &:focus-within { border-color: var(--accent-dim); box-shadow: $focus-ring; }
+
+    input {
+        flex: 1;
+        min-width: 0;
+        border: 0;
+        outline: none;
+        background: transparent;
+        color: var(--text);
+        font-size: $text-sm;
+        font-family: inherit;
+
+        &::placeholder { color: var(--text-ghost); }
+    }
+}
+
+// Empty filters pane: what is showing, and one tap to start narrowing it.
+.sk-gridstart {
+    display: flex;
+    flex-direction: column;
+    gap: $space-3;
+
+    &__lead {
+        margin: 0;
+        font-size: $text-sm;
+        color: var(--text-dim);
+    }
+
+    // A field chip that adds a condition on that field. Doubled class: it is
+    // also a .sk-gridrule__tag, whose capitalize would turn "Last seen" into
+    // "Last Seen".
+    &__field.sk-gridrule__tag {
+        display: inline-flex;
+        align-items: center;
+        gap: $space-tight;
+        text-transform: none;
+
+        svg { color: var(--text-ghost); }
+        &:hover svg { color: var(--accent-bright); }
+    }
+}
+
+.sk-gridsec {
+    padding: $space-5 $space-5;
+    border-bottom: 1px solid var(--border-soft);
+
+    &__head {
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        margin-bottom: $space-3;
+
+        &--separated { margin-top: 18px; }
+    }
+
+    &__t {
+        font-size: $text-xs;
+        color: var(--text-faint);
+        flex: 1;
+    }
+
+    // Right-hand figure on a section head ("9 of 12 shown").
+    &__meta {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+        font-variant-numeric: tabular-nums;
+    }
+
+    // "Add condition": sits where the next condition will appear.
+    &__add {
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        gap: $space-tight;
+        width: 100%;
+        height: $control-md;
+        margin-top: $space-3;
+        border: 1px dashed var(--border);
+        border-radius: $radius-card;
+        background: transparent;
+        color: var(--text-dim);
+        font-size: $text-sm;
+        font-family: inherit;
+        cursor: pointer;
+        transition: 0.12s;
+
+        &:hover {
+            border-color: var(--accent-dim);
+            @include status-variant(var(--accent-bright), var(--accent-bg));
+        }
+    }
+
+    &__hint {
+        font-size: $text-sm;
+        color: var(--text-faint);
+        margin-bottom: $space-3;
+    }
+
+    &__tags { display: flex; flex-wrap: wrap; gap: 6px; }
+}
+
+.sk-gridseg {
+    display: inline-flex;
+    gap: $space-hair;
+    background: var(--surface-3);
+    border: 1px solid var(--border);
+    border-radius: $radius-control;
+    padding: 1px; // segmented: 28px items + 1px inset + border = 32
+
+    button {
+        height: $control-sm;
+        padding: 0 $space-3;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        font-size: $text-xs;
+        font-weight: $font-weight-medium;
+        font-family: inherit;
+        color: var(--text-faint);
+        cursor: pointer;
+
+        &.is-on { @include status-variant(var(--accent-bright), var(--accent-bg)); }
+    }
+
+    &--wide { width: fit-content; }
+}
+
+// One condition: field, operator and remove on a row, its value underneath.
+.sk-gridrule {
+    display: grid;
+    grid-template-columns: 1fr 132px $control-md;
+    gap: $space-2 $space-tight;
+    align-items: center;
+    padding: $space-3;
+    border: 1px solid var(--border-soft);
+    border-radius: $radius-card;
+    background: var(--surface-0);
+
+    &__value { grid-column: 1 / -1; }
+
+    // Field / operator / on-off pickers: the shared compact Select, filling
+    // its grid cell instead of sizing to content.
+    &__sel.ui-select-trigger {
+        width: 100%;
+        min-width: 0;
+        font-size: $text-sm;
+    }
+
+    input[type='text'],
+    input[type='number'],
+    input[type='date'] {
+        width: 100%;
+        height: $control-md;
+        padding: 0 $space-3;
+        border-radius: $radius-control;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        color: var(--text);
+        font-size: $text-sm;
+        outline: none;
+
+        &:focus { border-color: var(--accent-dim); box-shadow: $focus-ring; }
+    }
+
+    &__del {
+        width: $control-md;
+        height: $control-md;
+        border: none;
+        border-radius: $radius-control;
+        background: transparent;
+        display: grid;
+        place-items: center;
+        color: var(--text-ghost);
+        cursor: pointer;
+
+        &:hover { @include status-variant(var(--red), var(--red-bg)); }
+    }
+
+    // Between two conditions: the and/or switch, on a hairline that ties the
+    // two cards together.
+    &__join {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        margin-block: $space-2;
+
+        &::before,
+        &::after {
+            content: '';
+            flex: 1;
+            border-top: 1px solid var(--border-soft);
+        }
+    }
+
+    &__enum { display: flex; flex-wrap: wrap; gap: 6px; }
+
+    &__tag {
+        height: $control-sm;
+        padding: 0 $space-3;
+        border-radius: $radius-control;
+        border: 1px solid var(--border);
+        background: var(--surface-2);
+        font-size: $text-xs;
+        font-family: inherit;
+        color: var(--text-dim);
+        cursor: pointer;
+        transition: 0.12s;
+        text-transform: capitalize;
+
+        &:hover { border-color: var(--border-strong); color: var(--text); }
+
+        &.is-on {
+            border-color: var(--accent-dim);
+            @include status-variant(var(--accent-bright), var(--accent-bg));
+        }
+    }
+}
+
+.sk-gridcol {
+    display: flex;
+    align-items: center;
+    gap: $space-3;
+    padding: $space-2 $space-2;
+    border-radius: $radius-card;
+    border: 1px solid transparent;
+    font-size: $text-sm;
+    color: var(--text-dim);
+    transition: 0.11s;
+
+    &:hover { background: var(--surface-2); border-color: var(--border); }
+    &.is-drag { opacity: 0.35; }
+    &.is-off .sk-gridcol__nm { color: var(--text-ghost); }
+    // A pinned column cannot be moved, so it offers no handle.
+    &.is-locked .sk-gridcol__grip { visibility: hidden; }
+
+    &__grip { color: var(--text-ghost); display: grid; place-items: center; cursor: grab; }
+    &__nm { flex: 1; min-width: 0; }
+
+    &__lock {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+    }
+}
+
+@keyframes sk-grid-pop {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
+}
+
+// ---------------------------------------------------------------- responsive
+// Below the tablet breakpoint the grid scrolls sideways rather than crushing
+// every track to unreadable width.
+@media (max-width: 900px) {
+    .sk-grid {
+        overflow-x: auto;
+
+        &__head,
+        &__row { min-width: 760px; }
+    }
+
+    .sk-viewpick__title { font-size: $text-md; }
+}
+
+// ---------------------------------------------------------------- recycle bin
+// Settings > Recycle bin. Deliberately quiet: this is a safety net, not a
+// destination — the loudest thing on it should be Restore, not Delete.
+.recyclebin {
+    &__impact {
+        display: grid;
+        gap: $space-2;
+        max-height: 35vh;
+        overflow: auto;
+        overflow-wrap: anywhere;
+        text-align: start;
+        color: var(--text-secondary);
+
+        span { display: block; }
+    }
+
+    &__rowactions {
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: $space-tight;
+    }
+
+    // Purge is the one irreversible control here, so it stays a quiet icon
+    // until you reach for it.
+    &__purge {
+        color: var(--text-ghost);
+
+        &:hover:not(:disabled) { color: var(--red); background: var(--red-bg); }
+    }
+
+    // "purges in 2d" — the last chance to notice before it is gone for good.
+    .sk-cell-sub.is-urgent { color: var(--amber); }
+}

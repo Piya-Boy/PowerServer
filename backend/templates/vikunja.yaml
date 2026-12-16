@@ -1,0 +1,77 @@
+id: vikunja
+name: Vikunja
+version: "1.0"
+description: Self-hosted to-do list and task and project manager.
+icon: https://serverkit.ai/imgs/template-icons/vikunja.svg
+website: https://vikunja.io
+documentation: https://vikunja.io/docs
+categories:
+  - productivity
+  - tasks
+
+variables:
+  - name: HTTP_PORT
+    description: Port for the Vikunja web UI (auto-assigned)
+    type: port
+    default: "3456"
+    hidden: true
+  - name: JWT_SECRET
+    description: Secret used to sign authentication tokens (auto-generated)
+    type: random
+    length: 48
+    hidden: true
+
+ports:
+  - port: "${HTTP_PORT}"
+    protocol: http
+    description: Vikunja Web UI
+
+requirements:
+  memory: 256MB
+  storage: 1GB
+
+compose:
+  services:
+    vikunja:
+      image: vikunja/vikunja:2.8.0
+      container_name: ${APP_NAME}
+      restart: unless-stopped
+      # The image runs as uid 1000 and ships no shell to fix ownership with,
+      # so it cannot write to freshly created volumes. Upstream's documented
+      # answer for volumes it does not own is to run as root in the container.
+      user: "0:0"
+      ports:
+        - "${HTTP_PORT}:3456"
+      environment:
+        VIKUNJA_SERVICE_SECRET: "${JWT_SECRET}"
+        # The web UI and the API are served from the same origin, so CORS is
+        # not needed; with it on, Vikunja 2 refuses to start without a
+        # public URL, which is not known until a domain is assigned.
+        VIKUNJA_CORS_ENABLE: "false"
+        VIKUNJA_DATABASE_TYPE: "sqlite"
+        VIKUNJA_DATABASE_PATH: "/db/vikunja.db"
+      volumes:
+        - vikunja-db:/db
+        - vikunja-files:/app/vikunja/files
+      healthcheck:
+        test: ["CMD", "/app/vikunja/vikunja", "healthcheck"]
+        interval: 30s
+        timeout: 10s
+        retries: 5
+        start_period: 20s
+
+  volumes:
+    vikunja-db:
+    vikunja-files:
+
+post_install: |
+  Vikunja is installed and running!
+
+  - Web UI: http://your-server:${HTTP_PORT}
+
+  Open the web UI and register the first user to create your account, then
+  start creating projects and tasks.
+
+  Tip: set VIKUNJA_SERVICE_PUBLICURL to your public address (e.g.
+  https://tasks.example.com) once you assign a domain, so links and the API
+  resolve correctly.

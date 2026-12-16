@@ -1,6 +1,8 @@
 id: matrix-synapse
 name: Matrix Synapse
-version: "1.98"
+version: "1.165"
+revision: 2
+one_shot_services: [synapse-init]
 description: Decentralized communication server for secure, federated messaging
 icon: https://serverkit.ai/imgs/template-icons/matrix-synapse.svg
 website: https://matrix.org
@@ -9,6 +11,13 @@ categories:
   - collaboration
   - chat
   - federation
+
+endpoint:
+  service: synapse
+  protocol: http
+  port_var: HTTP_PORT
+  path: /_matrix/client/versions
+  timeout: 120
 
 variables:
   - name: HTTP_PORT
@@ -37,10 +46,28 @@ volumes:
     path: /data
     description: Synapse data
 
+requirements:
+  memory: 2GB
+  storage: 10GB
+
 compose:
   services:
+    # Writes homeserver.yaml and the signing key into the data volume on first
+    # start; on later starts it only fills in whatever is missing. The image
+    # stopped building its config from environment variables at start-up.
+    synapse-init:
+      image: matrixdotorg/synapse:v${VERSION:-1.165.0}
+      container_name: ${APP_NAME}-init
+      restart: "no"
+      command: generate
+      environment:
+        - SYNAPSE_SERVER_NAME=${SERVER_NAME}
+        - SYNAPSE_REPORT_STATS=no
+      volumes:
+        - synapse_data:/data
+
     synapse:
-      image: matrixdotorg/synapse:v${VERSION:-1.98.0}
+      image: matrixdotorg/synapse:v${VERSION:-1.165.0}
       container_name: ${APP_NAME}
       restart: unless-stopped
       environment:
@@ -52,7 +79,10 @@ compose:
         - "${HTTP_PORT}:8008"
         - "8448:8448"
       depends_on:
-        - postgres
+        synapse-init:
+          condition: service_completed_successfully
+        postgres:
+          condition: service_started
 
     postgres:
       image: postgres:15-alpine
@@ -71,9 +101,5 @@ compose:
     synapse_db:
 
 post_install: |
-  # Generate initial config
-  docker run -it --rm \
-    -v synapse_data:/data \
-    -e SYNAPSE_SERVER_NAME=${SERVER_NAME} \
-    -e SYNAPSE_REPORT_STATS=no \
-    matrixdotorg/synapse:v${VERSION:-1.98.0} generate
+  The initial config is generated for you on first start, in the data volume
+  as /data/homeserver.yaml. Edit that file to change settings, then restart.

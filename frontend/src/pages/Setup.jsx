@@ -1,34 +1,40 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { useAuth } from '../contexts/useAuth.js';
 import { Check, ArrowLeft } from 'lucide-react';
-import ServerKitLogo from '../assets/ServerKitLogo.svg';
+import ServerKitLogo from '../components/ServerKitLogo';
 import SetupStepAccount from '../components/setup/SetupStepAccount';
 import SetupStepIntent from '../components/setup/SetupStepIntent';
-import SetupStepTier from '../components/setup/SetupStepTier';
+import SetupStepCapacity from '../components/setup/SetupStepCapacity';
+import SetupStepSecurity from '../components/setup/SetupStepSecurity';
 import SetupStepSummary from '../components/setup/SetupStepSummary';
+import { Button } from '@/components/ui/button';
+import { useTranslation } from 'react-i18next';
 
-const TOTAL_STEPS = 4;
+const TOTAL_STEPS = 5;
 
 const STEP_TITLES = [
     'Account',
     'Use Cases',
-    'Resources',
+    'Capacity',
+    'Security',
     'Summary',
 ];
 
 const Setup = () => {
-    const { isAuthenticated, completeOnboarding } = useAuth();
+    const { t } = useTranslation();
+    const { isAuthenticated, completeOnboarding, publicTitle } = useAuth();
     const navigate = useNavigate();
 
     const [currentStep, setCurrentStep] = useState(1);
     const [accountInfo, setAccountInfo] = useState(null);
     const [useCases, setUseCases] = useState([]);
+    const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
 
     // If user is already authenticated (e.g. page refresh mid-wizard), skip to step 2
     useEffect(() => {
-        if (isAuthenticated && currentStep === 1) {
-            setCurrentStep(2);
+        if (isAuthenticated) {
+            setCurrentStep(step => step === 1 ? 2 : step);
         }
     }, [isAuthenticated]);
 
@@ -42,12 +48,17 @@ const Setup = () => {
         setCurrentStep(3);
     }
 
-    function handleTierComplete() {
+    function handleCapacityComplete() {
         setCurrentStep(4);
     }
 
-    async function handleFinish() {
-        await completeOnboarding(useCases);
+    function handleSecurityComplete(enabled) {
+        setTwoFactorEnabled(Boolean(enabled));
+        setCurrentStep(5);
+    }
+
+    async function handleFinish(installedExtensions = [], sidebarPreset = null, securityPosture = 'minimal') {
+        await completeOnboarding(useCases, installedExtensions, sidebarPreset, securityPosture);
         navigate('/');
     }
 
@@ -94,16 +105,19 @@ const Setup = () => {
                 );
             case 3:
                 return (
-                    <SetupStepTier
+                    <SetupStepCapacity
                         useCases={useCases}
-                        onComplete={handleTierComplete}
+                        onComplete={handleCapacityComplete}
                     />
                 );
             case 4:
+                return <SetupStepSecurity onComplete={handleSecurityComplete} />;
+            case 5:
                 return (
                     <SetupStepSummary
                         accountInfo={accountInfo}
                         useCases={useCases}
+                        twoFactorEnabled={twoFactorEnabled}
                         onFinish={handleFinish}
                     />
                 );
@@ -116,28 +130,22 @@ const Setup = () => {
         <div className="setup-wizard">
             <div className="wizard-card">
                 <div className="wizard-header">
-                    <img
-                        className="wizard-logo"
-                        src={ServerKitLogo}
-                        alt="ServerKit"
-                        width="48"
-                        height="48"
-                    />
-                    <h1>Welcome to ServerKit</h1>
-                    <p>Let's get your server ready</p>
+                    <ServerKitLogo className="wizard-logo" width={48} height={48} />
+                    <h1>{t('setup.welcome', 'Welcome to {{panel}}', { panel: publicTitle })}</h1>
+                    <p>{t('setup.subtitle', 'Set up your server')}</p>
                 </div>
 
                 {renderProgressBar()}
 
                 {currentStep > 2 && (
-                    <button
-                        className="btn-wizard-prev"
+                    <Button
+                        variant="ghost"
+                        className="btn-wizard-prev setup-back-action"
                         onClick={handleBack}
-                        style={{ marginBottom: 16 }}
                     >
                         <ArrowLeft size={16} />
-                        Back
-                    </button>
+                        {t('common.actions.back', 'Back')}
+                    </Button>
                 )}
 
                 {renderStep()}

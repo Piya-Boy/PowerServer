@@ -6,11 +6,12 @@ This service routes Docker commands to the appropriate agent
 and returns the results.
 """
 
-from typing import Optional, List, Dict, Any
-from flask_jwt_extended import get_jwt_identity
+from typing import List, Dict, Any
 
 from app.services.agent_registry import agent_registry
+from app.services.remote_command_dispatcher import dispatch_agent_command
 from app.models.server import Server
+from app.utils.formatting import format_bytes
 
 
 class RemoteDockerService:
@@ -41,12 +42,12 @@ class RemoteDockerService:
             # Use local Docker
             from app.services.docker_service import DockerService
             try:
-                containers = DockerService.list_containers(all=all)
+                containers = DockerService.list_containers(all_containers=all)
                 return {'success': True, 'data': containers}
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:list',
             params={'all': all},
@@ -59,12 +60,12 @@ class RemoteDockerService:
         if not server_id or server_id == 'local':
             from app.services.docker_service import DockerService
             try:
-                info = DockerService.inspect_container(container_id)
+                info = DockerService.get_container(container_id)
                 return {'success': True, 'data': info}
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:inspect',
             params={'id': container_id},
@@ -82,7 +83,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:start',
             params={'id': container_id},
@@ -104,7 +105,7 @@ class RemoteDockerService:
         if timeout:
             params['timeout'] = timeout
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:stop',
             params=params,
@@ -126,7 +127,7 @@ class RemoteDockerService:
         if timeout:
             params['timeout'] = timeout
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:restart',
             params=params,
@@ -150,7 +151,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:remove',
             params={
@@ -172,7 +173,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:stats',
             params={'id': container_id},
@@ -210,7 +211,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:container:logs',
             params={
@@ -236,7 +237,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:image:list',
             params={},
@@ -254,7 +255,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:image:pull',
             params={'image': image},
@@ -273,7 +274,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:image:remove',
             params={'id': image_id, 'force': force},
@@ -293,7 +294,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:volume:list',
             params={},
@@ -311,7 +312,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:volume:remove',
             params={'name': name, 'force': force},
@@ -331,17 +332,124 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:network:list',
             params={},
             user_id=user_id
         )
 
+    @staticmethod
+    def remove_network(server_id: str, network_id: str, user_id: int = None) -> Dict[str, Any]:
+        """Remove a network on a remote server"""
+        if not server_id or server_id == 'local':
+            from app.services.docker_service import DockerService
+            try:
+                DockerService.remove_network(network_id)
+                return {'success': True}
+            except Exception as e:
+                return {'success': False, 'error': str(e)}
+
+        return dispatch_agent_command(
+            server_id=server_id,
+            action='docker:network:remove',
+            params={'id': network_id},
+            user_id=user_id
+        )
+
     # ==================== System ====================
 
     @staticmethod
-    def get_system_metrics(server_id: str, user_id: int = None) -> Dict[str, Any]:
+    def _human_bytes(n: int) -> str:
+        return format_bytes(n, suffix_sep='')
+
+    @classmethod
+    def _normalize_agent_metrics(cls, flat: Dict[str, Any]) -> Dict[str, Any]:
+        # Agent emits a flat shape (cpu_percent, memory_used, …); the panel
+        # frontend (Dashboard, MetricsGraph) was designed against the nested
+        # shape that local SystemService.get_all_metrics returns. Project the
+        # flat agent payload into the nested shape and keep the flat fields
+        # for callers that still consume them (ServerDetail MetricsTab).
+        if not isinstance(flat, dict):
+            return flat
+
+        def h(value):
+            # Probe honesty: a counter the agent could not
+            # determine stays None — never 0, which would render as a real
+            # reading — and gets no human string.
+            return cls._human_bytes(value) if value is not None else None
+
+        mem_total = flat.get('memory_total')
+        mem_used = flat.get('memory_used')
+        mem_avail = (max(mem_total - mem_used, 0)
+                     if mem_total is not None and mem_used is not None else None)
+        disk_total = flat.get('disk_total')
+        disk_used = flat.get('disk_used')
+        disk_free = (max(disk_total - disk_used, 0)
+                     if disk_total is not None and disk_used is not None else None)
+        swap_total = flat.get('swap_total')
+        swap_used = flat.get('swap_used')
+        net_tx = flat.get('network_tx')
+        net_rx = flat.get('network_rx')
+        nested = {
+            'cpu': {
+                'percent': flat.get('cpu_percent'),
+                'count_logical': len(flat.get('cpu_per_core') or []) or None,
+                'per_cpu': flat.get('cpu_per_core') or [],
+            },
+            'memory': {
+                'ram': {
+                    'total': mem_total,
+                    'used': mem_used,
+                    'available': mem_avail,
+                    'cached': None,  # agents do not report cached memory
+                    'percent': flat.get('memory_percent'),
+                    'total_human': h(mem_total),
+                    'used_human': h(mem_used),
+                    'available_human': h(mem_avail),
+                    'cached_human': None,
+                },
+                'swap': {
+                    'total': swap_total,
+                    'used': swap_used,
+                    'percent': flat.get('swap_percent'),
+                    'total_human': h(swap_total),
+                    'used_human': h(swap_used),
+                },
+            },
+            'disk': {
+                'partitions': [{
+                    'mountpoint': '/',
+                    'total': disk_total,
+                    'used': disk_used,
+                    'free': disk_free,
+                    'percent': flat.get('disk_percent'),
+                    'total_human': h(disk_total),
+                    'used_human': h(disk_used),
+                    'free_human': h(disk_free),
+                }],
+            },
+            'network': {
+                'io': {
+                    'bytes_sent': net_tx,
+                    'bytes_recv': net_rx,
+                    'bytes_sent_human': h(net_tx),
+                    'bytes_recv_human': h(net_rx),
+                },
+            },
+            'load_average': {
+                '1min': flat.get('load_avg_1'),
+                '5min': flat.get('load_avg_5'),
+                '15min': flat.get('load_avg_15'),
+            },
+        }
+        # Merge — flat keys preserved for legacy consumers
+        merged = dict(flat)
+        merged.update(nested)
+        return merged
+
+    @classmethod
+    def get_system_metrics(cls, server_id: str, user_id: int = None) -> Dict[str, Any]:
         """Get system metrics from a remote server"""
         if not server_id or server_id == 'local':
             from app.services.system_service import SystemService
@@ -351,12 +459,16 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        result = dispatch_agent_command(
             server_id=server_id,
             action='system:metrics',
             params={},
             user_id=user_id
         )
+        if result.get('success') and isinstance(result.get('data'), dict):
+            result = dict(result)
+            result['data'] = cls._normalize_agent_metrics(result['data'])
+        return result
 
     @staticmethod
     def get_system_info(server_id: str, user_id: int = None) -> Dict[str, Any]:
@@ -369,7 +481,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='system:info',
             params={},
@@ -379,39 +491,77 @@ class RemoteDockerService:
     # ==================== Utility ====================
 
     @staticmethod
-    def get_available_servers() -> List[Dict[str, Any]]:
+    def get_available_servers(user=None) -> List[Dict[str, Any]]:
         """
         Get list of available servers for Docker operations.
 
         Returns servers that are online and have Docker permissions.
         """
-        # Always include local server
+        # Always include local server. Its capacity is read live rather than
+        # from the Server table — there is no Server row for the panel host.
         servers = [{
             'id': 'local',
             'name': 'Local (this server)',
             'status': 'online',
-            'is_local': True
+            'is_local': True,
+            **RemoteDockerService._local_capacity(),
         }]
 
         # Get remote servers
         connected_ids = set(agent_registry.get_connected_servers())
 
-        remote_servers = Server.query.filter(
-            Server.status.in_(['online', 'connecting'])
-        ).all()
+        query = Server.query.filter(Server.status.in_(['online', 'connecting']))
+        if user is not None:
+            from app.services.workspace_service import WorkspaceService
+            query = WorkspaceService.filter_accessible_servers(query, user)
+        remote_servers = query.all()
 
         for server in remote_servers:
             has_docker_perm = server.has_permission('docker:container:read')
+            # Capabilities and allowed_paths are only meaningful when the
+            # agent is actually connected (in-memory registry state).
+            caps = agent_registry.get_capabilities(server.id) if server.id in connected_ids else None
+            allowed_paths = agent_registry.get_allowed_paths(server.id) if server.id in connected_ids else []
             servers.append({
                 'id': server.id,
                 'name': server.name,
                 'status': 'online' if server.id in connected_ids else server.status,
                 'is_local': False,
                 'has_docker': has_docker_perm,
-                'group_name': server.group.name if server.group else None
+                'group_name': server.group.name if server.group else None,
+                'capabilities': caps or {},
+                'allowed_paths': allowed_paths,
+                # linux/windows/darwin — lets target-aware UIs (File Manager
+                # quick links) offer paths that exist on that box.
+                'os_type': server.os_type,
+                # Agent's self-reported footprint (null until an agent that
+                # reports it connects) — preferred over installer conventions.
+                'agent_install_dir': server.agent_install_dir,
+                'agent_config_dir': server.agent_config_dir,
+                # Capacity, so placement UIs (the template deploy drawer) can
+                # show what a target actually has before you pick it. Null until
+                # an agent reports system info.
+                'cpu_cores': server.cpu_cores,
+                'total_memory': server.total_memory,
+                'total_disk': server.total_disk,
             })
 
         return servers
+
+    @staticmethod
+    def _local_capacity() -> Dict[str, Any]:
+        """Best-effort CPU/RAM/disk for the panel host. Absent psutil (or on a
+        platform where a probe raises) the keys come back null and capacity is
+        simply not shown — never a hard failure of the server list."""
+        capacity = {'cpu_cores': None, 'total_memory': None, 'total_disk': None}
+        try:
+            import psutil
+            capacity['cpu_cores'] = psutil.cpu_count(logical=True)
+            capacity['total_memory'] = psutil.virtual_memory().total
+            capacity['total_disk'] = psutil.disk_usage('/').total
+        except Exception:
+            pass
+        return capacity
 
     # ==================== Docker Compose ====================
 
@@ -435,7 +585,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:list',
             params={},
@@ -463,7 +613,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:ps',
             params={'project_path': project_path},
@@ -494,7 +644,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:up',
             params={
@@ -530,7 +680,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:down',
             params={
@@ -566,7 +716,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:logs',
             params={
@@ -601,7 +751,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:restart',
             params={
@@ -634,7 +784,7 @@ class RemoteDockerService:
             except Exception as e:
                 return {'success': False, 'error': str(e)}
 
-        return agent_registry.send_command(
+        return dispatch_agent_command(
             server_id=server_id,
             action='docker:compose:pull',
             params={

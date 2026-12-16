@@ -1,39 +1,35 @@
-from flask import Blueprint, request, jsonify
+# Bucket: PER-APP. Per-app Python runtime routes gate on the shared
+# app-access seam (can_access_app for reads, can_edit_app for mutations);
+# host-level interpreter management stays admin-only.
+from flask import Blueprint, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.middleware.rbac import admin_required
 from app.models import User, Application
 from app.services.python_service import PythonService
 from app import db
+from app.exceptions import not_found, permission_denied
+from app.api._request import json_object
 
 python_bp = Blueprint('python', __name__)
 
 
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
-
-
 def get_app_or_404(app_id, current_user_id):
-    """Get application and verify access."""
+    """Get application and verify read access. Read endpoints rely on this gate;
+    mutating endpoints additionally carry @admin_required, so honoring per-resource
+    grants here (#33) safely opens only the read GETs to grantees. Uses can_access_app
+    (user.id), which also fixes the int-vs-str identity comparison."""
+    from app.services.resource_grant_service import ResourceGrantService
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return None, ({'error': 'Application not found'}, 404)
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return None, ({'error': 'Access denied'}, 403)
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     if app.app_type not in ['flask', 'django']:
-        return None, ({'error': 'Application is not a Python app'}, 400)
+        return None, ({'error': 'This service is not a Python service'}, 400)
 
     return app, None
 
@@ -53,11 +49,10 @@ def get_versions():
 
 # Application creation
 @python_bp.route('/apps/flask', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_flask_app():
     """Create a new Flask application."""
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400
@@ -108,16 +103,15 @@ def create_flask_app():
     return jsonify({
         'success': True,
         'app_id': app.id,
-        'message': 'Flask application created successfully'
+        'message': 'Flask service created'
     }), 201
 
 
 @python_bp.route('/apps/django', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_django_app():
     """Create a new Django application."""
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400
@@ -169,13 +163,12 @@ def create_django_app():
         'success': True,
         'app_id': app.id,
         'project_name': result.get('project_name'),
-        'message': 'Django application created successfully'
+        'message': 'Django service created'
     }), 201
 
 
 # Virtual environment management
 @python_bp.route('/apps/<int:app_id>/venv', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_venv(app_id):
     """Create or recreate virtual environment."""
@@ -202,7 +195,6 @@ def get_packages(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/packages', methods=['POST'])
-@jwt_required()
 @admin_required
 def install_packages(app_id):
     """Install packages."""
@@ -211,7 +203,7 @@ def install_packages(app_id):
     if error:
         return jsonify(error[0]), error[1]
 
-    data = request.get_json()
+    data = json_object()
     packages = data.get('packages') if data else None
 
     result = PythonService.install_requirements(app.root_path, packages)
@@ -219,7 +211,6 @@ def install_packages(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/requirements', methods=['POST'])
-@jwt_required()
 @admin_required
 def freeze_requirements(app_id):
     """Freeze requirements to requirements.txt."""
@@ -257,7 +248,6 @@ def get_env_vars(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/env', methods=['PUT'])
-@jwt_required()
 @admin_required
 def set_env_vars(app_id):
     """Set environment variables."""
@@ -266,7 +256,7 @@ def set_env_vars(app_id):
     if error:
         return jsonify(error[0]), error[1]
 
-    data = request.get_json()
+    data = json_object()
     if not data or 'env_vars' not in data:
         return jsonify({'error': 'env_vars is required'}), 400
 
@@ -275,7 +265,6 @@ def set_env_vars(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/env/<key>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def delete_env_var(app_id, key):
     """Delete an environment variable."""
@@ -290,7 +279,6 @@ def delete_env_var(app_id, key):
 
 # Process control
 @python_bp.route('/apps/<int:app_id>/start', methods=['POST'])
-@jwt_required()
 @admin_required
 def start_app(app_id):
     """Start the application."""
@@ -308,7 +296,6 @@ def start_app(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/stop', methods=['POST'])
-@jwt_required()
 @admin_required
 def stop_app(app_id):
     """Stop the application."""
@@ -326,7 +313,6 @@ def stop_app(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/restart', methods=['POST'])
-@jwt_required()
 @admin_required
 def restart_app(app_id):
     """Restart the application."""
@@ -371,7 +357,6 @@ def get_gunicorn_config(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/gunicorn', methods=['PUT'])
-@jwt_required()
 @admin_required
 def update_gunicorn_config(app_id):
     """Update Gunicorn configuration."""
@@ -380,7 +365,7 @@ def update_gunicorn_config(app_id):
     if error:
         return jsonify(error[0]), error[1]
 
-    data = request.get_json()
+    data = json_object()
     if not data or 'content' not in data:
         return jsonify({'error': 'content is required'}), 400
 
@@ -390,7 +375,6 @@ def update_gunicorn_config(app_id):
 
 # Django-specific
 @python_bp.route('/apps/<int:app_id>/migrate', methods=['POST'])
-@jwt_required()
 @admin_required
 def run_migrations(app_id):
     """Run database migrations."""
@@ -404,7 +388,6 @@ def run_migrations(app_id):
 
 
 @python_bp.route('/apps/<int:app_id>/collectstatic', methods=['POST'])
-@jwt_required()
 @admin_required
 def collect_static(app_id):
     """Collect static files (Django only)."""
@@ -414,7 +397,7 @@ def collect_static(app_id):
         return jsonify(error[0]), error[1]
 
     if app.app_type != 'django':
-        return jsonify({'error': 'Only supported for Django apps'}), 400
+        return jsonify({'error': 'This only works for Django services'}), 400
 
     result = PythonService.collect_static(app.root_path, app.app_type)
     return jsonify(result), 200 if result['success'] else 400
@@ -422,7 +405,6 @@ def collect_static(app_id):
 
 # Command execution
 @python_bp.route('/apps/<int:app_id>/run', methods=['POST'])
-@jwt_required()
 @admin_required
 def run_command(app_id):
     """Run a command in the app context."""
@@ -431,7 +413,7 @@ def run_command(app_id):
     if error:
         return jsonify(error[0]), error[1]
 
-    data = request.get_json()
+    data = json_object()
     if not data or 'command' not in data:
         return jsonify({'error': 'command is required'}), 400
 
@@ -447,7 +429,6 @@ def run_command(app_id):
 
 # Delete application
 @python_bp.route('/apps/<int:app_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def delete_app(app_id):
     """Delete a Python application."""
@@ -456,7 +437,7 @@ def delete_app(app_id):
     if error:
         return jsonify(error[0]), error[1]
 
-    data = request.get_json() or {}
+    data = json_object()
     remove_files = data.get('remove_files', False)
 
     result = PythonService.delete_app(app.name, app.root_path, remove_files)

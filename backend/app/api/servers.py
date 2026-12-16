@@ -6,18 +6,182 @@ Endpoints for managing remote servers and their agents.
 
 import os
 import hashlib
-import requests
+import hmac
 from datetime import datetime, timedelta
-from flask import Blueprint, request, jsonify, Response, current_app, redirect
+from flask import Blueprint, request, jsonify, current_app
 from flask_jwt_extended import jwt_required, get_jwt_identity
 
-from app import db
-from app.models import User
+from sqlalchemy.orm import joinedload
+from app import db, limiter
+from app.services import permission_levels
+from app.services.server_metrics_service import latest_metrics_by_server
+from app.services.server_workload_service import workload_counts_by_server
+from app.api._query import apply_query, QueryParseError
+from app.api._request import json_object
 from app.models.server import Server, ServerGroup, ServerMetrics, ServerCommand, AgentSession
 from app.services.agent_registry import agent_registry
-from app.middleware.rbac import admin_required, developer_required
+from app.services.remote_command_dispatcher import dispatch_agent_command
+from app.services import connection_string as connection_string_codec
+from app.middleware.rbac import admin_required, auth_required, developer_required, get_current_user
+from app.middleware.api_scope_middleware import require_scope
+from app.exceptions import (
+    NotFoundError, PermissionDeniedError, ValidationError, agent_offline, field_required,
+    not_found,
+)
+from app.utils.ip_utils import validate_ip_pattern
+from app.services.anomaly_detection_service import anomaly_detection_service
+from app.services.server_metrics_service import ServerMetricsService
+
+
+# Default token lifetime when the caller doesn't specify one. 7 days is
+# the sweet spot from the design discussion: long enough that "I'll set
+# this up later tonight" survives, short enough that an abandoned string
+# doesn't linger forever as a usable bearer credential.
+_DEFAULT_TOKEN_TTL_SECONDS = 7 * 24 * 60 * 60
+
+# Sentinel placeholder name used while a server row exists but no agent
+# has registered against it yet. The register endpoint replaces this
+# with the agent's reported hostname; the prefix check there is the
+# reason the format here must stay stable.
+_PLACEHOLDER_NAME_PREFIX = "Pending pairing ("
+
+
+def _placeholder_name(server_id: str) -> str:
+    """Generate the placeholder name shown in the panel until pairing
+    completes. Includes a short id suffix so multiple unpaired rows are
+    distinguishable."""
+    return f"{_PLACEHOLDER_NAME_PREFIX}{server_id[:8]})"
+
+
+def _is_placeholder_name(name) -> bool:
+    """True if the given name is the placeholder we issued at create
+    time. Used by the register endpoint to decide whether overwriting
+    with the agent's hostname is safe (a user-chosen name shouldn't be
+    clobbered on re-pair)."""
+    return isinstance(name, str) and name.startswith(_PLACEHOLDER_NAME_PREFIX)
+
+
+def _resolve_token_expiry(expires_in):
+    """Convert an ``expires_in`` request field to a concrete datetime.
+
+    - missing / None       → default 7 days
+    - positive int seconds → that many seconds from now
+    - -1                   → "never" (100 years out — DB-safe sentinel)
+    """
+    if expires_in is None:
+        seconds = _DEFAULT_TOKEN_TTL_SECONDS
+    elif expires_in == -1:
+        return datetime.utcnow() + timedelta(days=365 * 100)
+    else:
+        try:
+            seconds = int(expires_in)
+        except (TypeError, ValueError):
+            seconds = _DEFAULT_TOKEN_TTL_SECONDS
+        if seconds <= 0:
+            seconds = _DEFAULT_TOKEN_TTL_SECONDS
+    return datetime.utcnow() + timedelta(seconds=seconds)
 
 servers_bp = Blueprint('servers', __name__)
+
+
+def _agent_failure_status(result):
+    """HTTP status for a failed agent command: an offline agent is a 503 and
+    a refused command a 403, so the UI can say which; anything else is 500."""
+    return {'AGENT_OFFLINE': 503, 'PERMISSION_DENIED': 403}.get(result.get('code'), 500)
+
+
+_READ_METHODS = ('GET', 'HEAD', 'OPTIONS')
+
+
+def _get_operable_server(server_id):
+    """The server, if the current user may operate it; 404 otherwise, so a
+    non-member can't tell a foreign workspace's server from a missing one.
+
+    On a mutating request the caller must also be able to WRITE in the
+    server's workspace: a member whose workspace role is `viewer` reads its
+    servers but may not change them, whatever their global role
+    (GHSA-m72h-hc66-5jwx). Checked here, at the one door every server route
+    goes through, so a new mutating route cannot forget it."""
+    from app.services.workspace_service import WorkspaceService
+    user = get_current_user()
+    server = WorkspaceService.get_accessible_server(user, server_id)
+    if server is None:
+        raise not_found('server')
+    if (request.method not in _READ_METHODS and server.workspace_id
+            and not WorkspaceService.can_write_in_workspace(user, server.workspace_id)):
+        raise PermissionDeniedError('You have read-only access to this workspace')
+    return server
+
+
+def _get_operable_alert(alert_id):
+    """The security alert, if the current user may act on it; 404 otherwise.
+
+    An alert follows its server, so it goes through the same door: a foreign
+    workspace's alert reads as missing, and a workspace viewer may not change
+    one. An alert tied to no server is panel-wide and for admins only."""
+    alert = anomaly_detection_service.get_alert(alert_id)
+    if alert is None:
+        raise NotFoundError('Alert not found')
+    if alert.server_id:
+        try:
+            _get_operable_server(alert.server_id)
+        except NotFoundError:
+            raise NotFoundError('Alert not found') from None
+    elif not get_current_user().is_admin:
+        raise NotFoundError('Alert not found')
+    return alert
+
+
+def _group_dict(group, include_servers=False):
+    """A server group as the current user sees it: a group is a fleet-wide
+    label, but its members and their count stop at the servers the caller
+    can access, so a group never lists a foreign workspace's servers."""
+    from app.services.workspace_service import WorkspaceService
+    user = get_current_user()
+    servers = [s for s in group.servers if WorkspaceService.can_access_server(user, s)]
+    result = group.to_dict()
+    result['server_count'] = len(servers)
+    if include_servers:
+        result['servers'] = [s.to_dict() for s in servers]
+    return result
+
+
+def _ip_pattern_errors(allowed_ips):
+    """One message per invalid allow-list entry; empty when all are valid."""
+    if not isinstance(allowed_ips, list):
+        return ['allowed_ips must be a list']
+    errors = []
+    for ip_pattern in allowed_ips:
+        is_valid, error = validate_ip_pattern(ip_pattern)
+        if not is_valid:
+            errors.append(f"Invalid pattern '{ip_pattern}': {error}")
+    return errors
+
+
+def _get_external_base_url():
+    """Return the public origin agents should use when this app sits behind a proxy."""
+    public_url = current_app.config.get('PUBLIC_URL') or os.environ.get('SERVERKIT_PUBLIC_URL')
+    if public_url:
+        return public_url.rstrip('/')
+
+    forwarded_proto = request.headers.get('X-Forwarded-Proto', request.scheme)
+    forwarded_host = request.headers.get('X-Forwarded-Host', request.host)
+
+    scheme = forwarded_proto.split(',')[0].strip() or request.scheme
+    host = forwarded_host.split(',')[0].strip() or request.host
+
+    return f"{scheme}://{host}".rstrip('/')
+
+
+def _get_external_websocket_url():
+    base_url = _get_external_base_url()
+
+    if base_url.startswith('https://'):
+        return f"wss://{base_url[len('https://'):]}/agent"
+    if base_url.startswith('http://'):
+        return f"ws://{base_url[len('http://'):]}/agent"
+
+    return f"{base_url}/agent"
 
 
 # ==================== Permission Profiles ====================
@@ -33,6 +197,11 @@ PERMISSION_PROFILES = {
             'docker:volume:read',
             'docker:network:read',
             'system:metrics:read',
+            # Fleet doctor / survey reads: let the panel probe
+            # host health without granting any mutating verb.
+            'doctor:read',
+            'systemd:read',
+            'survey:read',
         ]
     },
     'docker_manager': {
@@ -46,6 +215,39 @@ PERMISSION_PROFILES = {
             'docker:network:*',
             'system:metrics:read',
             'system:logs:read',
+            'doctor:read',
+            'systemd:read',
+            'survey:read',
+        ]
+    },
+    'deployment_runner': {
+        'name': 'Deployment Runner',
+        'description': 'Deploy and operate ServerKit-managed Docker Compose apps',
+        'permissions': [
+            'docker:container:*',
+            'docker:image:*',
+            'docker:compose:*',
+            'docker:volume:*',
+            'docker:network:*',
+            'file:read',
+            'file:write',
+            'file:list',
+            'system:metrics:read',
+            'system:logs:read',
+            'doctor:read',
+            'systemd:read',
+            'survey:read',
+        ]
+    },
+    'ssh_access': {
+        'name': 'SSH Access',
+        'description': 'Add and remove authorized SSH keys (Faro access grants), plus health reads',
+        'permissions': [
+            'ssh:keys:*',
+            'system:metrics:read',
+            'doctor:read',
+            'systemd:read',
+            'survey:read',
         ]
     },
     'full_access': {
@@ -61,20 +263,20 @@ PERMISSION_PROFILES = {
 @servers_bp.route('/groups', methods=['GET'])
 @jwt_required()
 def list_groups():
-    """List all server groups"""
+    """List all server groups. Groups are fleet-wide labels; the member
+    count is of the servers the caller can access."""
     groups = ServerGroup.query.all()
-    return jsonify([g.to_dict() for g in groups])
+    return jsonify([_group_dict(g) for g in groups])
 
 
 @servers_bp.route('/groups', methods=['POST'])
-@jwt_required()
 @developer_required
 def create_group():
     """Create a new server group"""
-    data = request.get_json()
+    data = json_object()
 
     if not data.get('name'):
-        return jsonify({'error': 'Name is required'}), 400
+        raise field_required('Name')
 
     group = ServerGroup(
         name=data['name'],
@@ -98,11 +300,10 @@ def get_group(group_id):
     if not group:
         return jsonify({'error': 'Group not found'}), 404
 
-    return jsonify(group.to_dict(include_servers=True))
+    return jsonify(_group_dict(group, include_servers=True))
 
 
 @servers_bp.route('/groups/<group_id>', methods=['PUT'])
-@jwt_required()
 @developer_required
 def update_group(group_id):
     """Update a server group"""
@@ -110,7 +311,7 @@ def update_group(group_id):
     if not group:
         return jsonify({'error': 'Group not found'}), 404
 
-    data = request.get_json()
+    data = json_object()
 
     if 'name' in data:
         group.name = data['name']
@@ -128,7 +329,6 @@ def update_group(group_id):
 
 
 @servers_bp.route('/groups/<group_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def delete_group(group_id):
     """Delete a server group"""
@@ -149,15 +349,30 @@ def delete_group(group_id):
 # ==================== Servers ====================
 
 @servers_bp.route('', methods=['GET'])
-@jwt_required()
+@auth_required()
+@require_scope('servers:read')
 def list_servers():
-    """List all servers"""
+    """List all servers.
+
+    API-key capable by deliberate decision (jwt_only_census exception):
+    a Vela host holds one scoped ServerKit key and polls this route, so
+    an X-API-Key with the servers:read scope is accepted alongside JWT.
+    """
     # Query parameters
     group_id = request.args.get('group_id')
     status = request.args.get('status')
     tag = request.args.get('tag')
 
-    query = Server.query
+    # Workspace-aware scoping (#33). Servers are global today, so with no workspace
+    # context this stays unfiltered; with a workspace context it filters to it.
+    from app.models import User
+    from app.services.workspace_service import WorkspaceService
+    user = get_current_user()
+    ws_id = WorkspaceService.resolve_workspace_id(
+        user, request.headers.get('X-Workspace-Id') or request.args.get('workspace_id'))
+    query = WorkspaceService.scope_query(Server.query, Server, user,
+                                         workspace_id=ws_id, owner_attr=None)
+    query = WorkspaceService.filter_accessible_servers(query, user)
 
     if group_id:
         query = query.filter_by(group_id=group_id)
@@ -166,88 +381,293 @@ def list_servers():
     if tag:
         query = query.filter(Server.tags.contains([tag]))
 
-    servers = query.order_by(Server.name).all()
+    # $select / $filter / $orderby / $skip / $top, all optional. No paging meta
+    # is emitted here: this route answers with a bare JSON array, and wrapping
+    # it in an envelope would break every existing caller.
+    try:
+        narrowed = apply_query(query, Server, request, select_extra=Server.DERIVED_FIELDS)
+    except QueryParseError as exc:
+        return jsonify({'error': str(exc)}), 400
+    query = narrowed.query
+    fields = narrowed.fields
 
-    # Add connection status
+    # `group_name` is a relationship load per row; hoist it when it is wanted.
+    if fields is None or 'group_name' in fields:
+        query = query.options(joinedload(Server.group))
+
+    # An explicit $orderby wins; otherwise keep the by-name default the list UI
+    # has always relied on.
+    servers = (query.all() if request.args.get('$orderby')
+               else query.order_by(Server.name).all())
+
+    # Keep the list's insertion-order contract; monitoring uses sample time.
+    metrics_by_server = latest_metrics_by_server(
+        (server.id for server in servers), order_by='id',
+    )
+
+    # What each server carries, when the caller wants it. Two queries for the
+    # whole list, scoped to the services this caller may see.
+    count_keys = [key for key in ('services_count', 'domains_count')
+                  if fields is None or key in fields]
+    workload = (workload_counts_by_server((server.id for server in servers), user, ws_id)
+                if count_keys else {})
+
     result = []
     for server in servers:
-        server_dict = server.to_dict()
+        server_dict = server.to_dict(fields=fields)
         server_dict['is_connected'] = agent_registry.is_agent_connected(server.id)
+        metrics = metrics_by_server.get(server.id)
+        if metrics:
+            server_dict['metrics'] = metrics.to_dict()
+        counts = workload.get(server.id)
+        if counts:
+            for key in count_keys:
+                server_dict[key] = counts[key]
         result.append(server_dict)
 
     return jsonify(result)
 
 
 @servers_bp.route('', methods=['POST'])
-@jwt_required()
 @developer_required
 def create_server():
     """
-    Create a new server and generate registration token.
+    Create a new server slot and generate a connection string.
 
-    Returns server info with registration token for agent installation.
+    The user no longer types a server name here — the agent's hostname
+    becomes the name on first register. We just allocate a row, mint a
+    single-use registration token, and bundle URL+token+expiry into one
+    pasteable string.
+
+    Body fields (all optional):
+      expires_in: token TTL in seconds. -1 = never, missing = 7 days.
+      description, group_id, tags, permissions, permission_profile,
+      allowed_ips: passed through unchanged.
     """
-    data = request.get_json()
-    user_id = get_jwt_identity()
-
-    if not data.get('name'):
-        return jsonify({'error': 'Name is required'}), 400
+    data = json_object()
+    # Through the one identity door: @developer_required admits API-key
+    # callers, for whom reading the JWT directly raises.
+    creator = get_current_user()
+    user_id = creator.id if creator else None
 
     # Generate registration token
     registration_token = Server.generate_registration_token()
 
-    # Get permissions from profile or custom list
-    permissions = data.get('permissions', [])
+    # Get permissions from profile or custom list. Default is `['*']`
+    # (full access) — ServerKit is single-tenant by default and the
+    # previous default of `[]` left every new server 403'ing on every
+    # action. Users who want a locked-down ACL pass an explicit list
+    # or `permission_profile`.
+    permissions = data.get('permissions')
     profile = data.get('permission_profile')
     if profile and profile in PERMISSION_PROFILES:
         permissions = PERMISSION_PROFILES[profile]['permissions']
+    elif permissions is None:
+        permissions = ['*']
+
+    expires_at = _resolve_token_expiry(data.get('expires_in'))
+
+    # Stamp the workspace (#33): the requested one (membership-checked) or the default.
+    from app.services.workspace_service import WorkspaceService
+    user = creator
+    ws_id = WorkspaceService.resolve_workspace_id(
+        user, request.headers.get('X-Workspace-Id') or request.args.get('workspace_id'))
+    # Role reconciliation (#33): a workspace 'viewer' member has read-only access to
+    # the active workspace and may not create resources in it (checked only when a
+    # workspace context is explicitly active, so no-context behavior is unchanged).
+    if ws_id is not None and not WorkspaceService.can_write_in_workspace(user, ws_id):
+        return jsonify({'error': 'You have read-only access to this workspace'}), 403
+    if ws_id is None:
+        ws_id = WorkspaceService.ensure_default_workspace().id
+
+    # Enforce workspace server quota.
+    server_count = Server.query.filter_by(workspace_id=ws_id).count()
+    quota_error = WorkspaceService.check_quota(ws_id, server_count, 'max_servers')
+    if quota_error:
+        return jsonify({'error': quota_error}), 403
 
     server = Server(
-        name=data['name'],
+        # Temporary name — replaced with the agent's hostname when the
+        # agent calls /register. _is_placeholder_name() in the register
+        # endpoint detects this and overwrites it; user-chosen names are
+        # left alone.
+        name=_PLACEHOLDER_NAME_PREFIX + "...)",
         description=data.get('description'),
         group_id=data.get('group_id'),
         tags=data.get('tags', []),
         permissions=permissions,
         allowed_ips=data.get('allowed_ips', []),
         registered_by=user_id,
-        registration_token_expires=datetime.utcnow() + timedelta(hours=24)
+        workspace_id=ws_id,
+        registration_token_expires=expires_at,
+        # What the install command asks for; the agent's report is the truth.
+        requested_permission_level=permission_levels.normalize(data.get('requested_level')),
     )
     server.set_registration_token(registration_token)
 
     db.session.add(server)
     db.session.commit()
 
+    # Now that the row has its UUID, give it a placeholder with a short
+    # id suffix so multiple unpaired rows are distinguishable in the UI.
+    server.name = _placeholder_name(server.id)
+    db.session.commit()
+
+    panel_url = _get_external_base_url()
+    conn_string = connection_string_codec.encode(
+        url=panel_url,
+        token=registration_token,
+        expires_at=expires_at,
+    )
+
     result = server.to_dict()
     result['registration_token'] = registration_token
     result['registration_expires'] = server.registration_token_expires.isoformat()
+    result['connection_string'] = conn_string
+    result['panel_url'] = panel_url
 
     return jsonify(result), 201
+
+
+@servers_bp.route('/<server_id>/workspace', methods=['PUT'])
+@developer_required
+def set_server_workspace(server_id):
+    """Reassign a server to a workspace (#33). Developer+; the target must be a
+    workspace the caller can access (member or admin). A null/'default' target
+    moves it back to the default workspace."""
+    from app.models import User
+    from app.models.workspace import Workspace
+    from app.services.workspace_service import WorkspaceService
+    user = get_current_user()
+    server = _get_operable_server(server_id)
+    if server.workspace_id and not WorkspaceService.can_write_in_workspace(user, server.workspace_id):
+        raise PermissionDeniedError("You have read-only access to this server's workspace")
+
+    target = json_object().get('workspace_id')
+    if target in (None, '', 'default'):
+        ws_id = WorkspaceService.ensure_default_workspace().id
+    else:
+        ws = Workspace.query.get(target)
+        if not ws:
+            return jsonify({'error': 'Workspace not found'}), 404
+        if not user.is_admin and WorkspaceService.get_user_role(ws.id, user.id) is None:
+            return jsonify({'error': 'Not a member of the target workspace'}), 403
+        # Role reconciliation (#33): a 'viewer' member can't move resources into it.
+        if not WorkspaceService.can_write_in_workspace(user, ws.id):
+            return jsonify({'error': 'You have read-only access to the target workspace'}), 403
+        # Enforce workspace server quota when moving a server into a workspace.
+        if server.workspace_id != ws.id:
+            server_count = Server.query.filter_by(workspace_id=ws.id).count()
+            quota_error = WorkspaceService.check_quota(ws.id, server_count, 'max_servers')
+            if quota_error:
+                return jsonify({'error': quota_error}), 403
+        ws_id = ws.id
+
+    server.workspace_id = ws_id
+    db.session.commit()
+    return jsonify({'message': 'Workspace updated', 'server': server.to_dict()}), 200
 
 
 @servers_bp.route('/<server_id>', methods=['GET'])
 @jwt_required()
 def get_server(server_id):
     """Get a server by ID"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     result = server.to_dict(include_metrics=True)
-    result['is_connected'] = agent_registry.is_agent_connected(server.id)
+    # Surface the live transport so the UI can disable / banner features
+    # that don't work when the agent is on the polling fallback (live
+    # logs, real-time metrics fan-out, terminal). Possible values:
+    #   "ws"   — long-lived Socket.IO connection, all features work
+    #   "poll" — REST polling fallback, streams unavailable
+    #   None   — agent not connected
+    agent = agent_registry.get_agent(server.id)
+    # Self-healing inconsistency check: if the Server row claims
+    # "online" but there's no in-memory agent (panel was restarted, or
+    # the agent process died without a clean disconnect), the status
+    # is lying. Flip it to "offline" so the UI doesn't show the user
+    # an "online" pill while the Docker tab errors with "Agent not
+    # connected." Persist the correction so subsequent reads agree.
+    if not agent and server.status == 'online':
+        server.status = 'offline'
+        try:
+            db.session.commit()
+            result['status'] = 'offline'
+        except Exception:
+            db.session.rollback()
+    result['is_connected'] = agent is not None
+    result['transport'] = agent.transport if agent else None
+    # Capability map the agent advertised on connect. When the agent is
+    # connected, prefer the live in-memory copy; when offline, fall back
+    # to the snapshot persisted by update_capabilities so the Overview
+    # tab can still render the last-known state instead of an empty
+    # screen. capabilities_stale + capabilities_at let the UI badge the
+    # data as cached.
+    if agent:
+        result['capabilities'] = dict(agent.capabilities)
+        result['runtimes'] = dict(agent.runtimes)
+        result['runtime_managers'] = dict(getattr(agent, 'runtime_managers', {}) or {})
+        result['allowed_paths'] = list(getattr(agent, 'allowed_paths', []) or [])
+        result['sudo'] = getattr(agent, 'sudo', '') or (server.cached_sudo or '')
+        result['systemd_json'] = bool(getattr(agent, 'systemd_json', server.cached_systemd_json or False))
+        result['platform'] = agent.platform
+        result['distro'] = agent.distro
+        result['distro_version'] = agent.distro_version
+        result['capabilities_stale'] = False
+        result['capabilities_at'] = server.capabilities_at.isoformat() + 'Z' if server.capabilities_at else None
+    else:
+        result['capabilities'] = dict(server.cached_capabilities or {})
+        result['runtimes'] = dict(server.cached_runtimes or {})
+        result['runtime_managers'] = dict(server.cached_runtime_managers or {})
+        result['allowed_paths'] = list(server.cached_allowed_paths or [])
+        result['sudo'] = server.cached_sudo or ''
+        result['systemd_json'] = bool(server.cached_systemd_json)
+        result['capabilities_stale'] = bool(server.capabilities_at)
+        result['capabilities_at'] = server.capabilities_at.isoformat() + 'Z' if server.capabilities_at else None
 
     return jsonify(result)
 
 
+@servers_bp.route('/<server_id>/timeline', methods=['GET'])
+@developer_required
+def get_server_timeline(server_id):
+    """Merge the server's accessible audit and checkpoint history."""
+    allowed = {'types', 'before', 'limit'}
+    unknown = set(request.args) - allowed
+    if unknown:
+        raise ValidationError(
+            'Unknown query parameters',
+            details={'fields': sorted(unknown)},
+        )
+    for key in allowed:
+        if len(request.args.getlist(key)) > 1:
+            raise ValidationError(
+                f'{key} must be provided at most once',
+                details={'field': key},
+            )
+
+    from app.services.server_timeline_service import ServerTimelineService
+
+    page = ServerTimelineService.get_timeline(
+        get_current_user(),
+        server_id,
+        types=request.args.get('types'),
+        before=request.args.get('before'),
+        limit=request.args.get('limit'),
+    )
+    return jsonify({
+        'events': page.events,
+        'next_cursor': page.next_cursor,
+    }), 200
+
+
 @servers_bp.route('/<server_id>', methods=['PUT'])
-@jwt_required()
 @developer_required
 def update_server(server_id):
     """Update a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
-    data = request.get_json()
+    data = json_object()
 
     if 'name' in data:
         server.name = data['name']
@@ -260,6 +680,9 @@ def update_server(server_id):
     if 'permissions' in data:
         server.permissions = data['permissions']
     if 'allowed_ips' in data:
+        errors = _ip_pattern_errors(data['allowed_ips'])
+        if errors:
+            raise ValidationError('Invalid IP patterns', details={'patterns': errors})
         server.allowed_ips = data['allowed_ips']
 
     # Handle permission profile
@@ -273,13 +696,10 @@ def update_server(server_id):
 
 
 @servers_bp.route('/<server_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def delete_server(server_id):
     """Delete a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     # Disconnect agent if connected
     if agent_registry.is_agent_connected(server_id):
@@ -292,32 +712,97 @@ def delete_server(server_id):
     return jsonify({'message': 'Server deleted'})
 
 
+# ==================== Onboarding State Machine ====================
+
+@servers_bp.route('/<server_id>/onboarding/start', methods=['POST'])
+@developer_required
+def start_server_onboarding(server_id):
+    """Begin the onboarding lifecycle for a server (pending -> validating ...)."""
+    from app.services.server_onboarding_service import ServerOnboardingService
+
+    _get_operable_server(server_id)
+
+    try:
+        status = ServerOnboardingService.start(server_id)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 404
+    return jsonify(status)
+
+
+@servers_bp.route('/<server_id>/onboarding/retry', methods=['POST'])
+@developer_required
+def retry_server_onboarding(server_id):
+    """Clear a failed onboarding and resume from validation."""
+    from app.services.server_onboarding_service import ServerOnboardingService
+
+    _get_operable_server(server_id)
+
+    try:
+        status = ServerOnboardingService.retry(server_id)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 404
+    return jsonify(status)
+
+
+@servers_bp.route('/<server_id>/onboarding/status', methods=['GET'])
+@jwt_required()
+def get_server_onboarding_status(server_id):
+    """Return the onboarding state + ordered progress log for a server."""
+    from app.services.server_onboarding_service import ServerOnboardingService
+
+    _get_operable_server(server_id)
+
+    try:
+        status = ServerOnboardingService.get_status(server_id)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 404
+    return jsonify(status)
+
+
 # ==================== Registration ====================
 
 @servers_bp.route('/<server_id>/regenerate-token', methods=['POST'])
-@jwt_required()
 @developer_required
 def regenerate_token(server_id):
-    """Regenerate registration token for a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    """Regenerate the registration token for a server and return a fresh
+    connection string.
+
+    Used both for first-pair (panel just created the row) and re-pair
+    (the agent was uninstalled / reinstalled and lost its credentials).
+    Body is optional; only ``expires_in`` is read (same semantics as
+    create_server).
+    """
+    server = _get_operable_server(server_id)
+
+    data = json_object(optional=True)
+    expires_at = _resolve_token_expiry(data.get('expires_in'))
 
     registration_token = Server.generate_registration_token()
     server.set_registration_token(registration_token)
-    server.registration_token_expires = datetime.utcnow() + timedelta(hours=24)
+    server.registration_token_expires = expires_at
+    server.requested_permission_level = permission_levels.normalize(data.get('requested_level'))
     server.status = 'pending'
     server.agent_id = None
 
     db.session.commit()
 
+    panel_url = _get_external_base_url()
+    conn_string = connection_string_codec.encode(
+        url=panel_url,
+        token=registration_token,
+        expires_at=expires_at,
+    )
+
     return jsonify({
         'registration_token': registration_token,
-        'registration_expires': server.registration_token_expires.isoformat()
+        'registration_expires': server.registration_token_expires.isoformat(),
+        'connection_string': conn_string,
+        'panel_url': panel_url,
     })
 
 
 @servers_bp.route('/register', methods=['POST'])
+@limiter.limit("5 per minute")
 def register_agent():
     """
     Agent registration endpoint.
@@ -332,18 +817,13 @@ def register_agent():
         "agent_version": "1.0.0"
     }
     """
-    data = request.get_json()
+    data = json_object()
 
     token = data.get('token')
-    if not token:
+    if not token or not isinstance(token, str):
         return jsonify({'error': 'Registration token required'}), 400
 
-    # Find server by token (need to check all servers)
-    server = None
-    for s in Server.query.filter(Server.registration_token_hash.isnot(None)).all():
-        if s.verify_registration_token(token):
-            server = s
-            break
+    server = Server.find_by_registration_token(token)
 
     if not server:
         return jsonify({'error': 'Invalid or expired registration token'}), 401
@@ -375,23 +855,32 @@ def register_agent():
         server.total_disk = system_info.get('total_disk', server.total_disk)
 
     server.agent_version = data.get('agent_version')
+    # Level is whatever the agent says it was installed with; the panel never
+    # sets it. A mismatch with the requested level is surfaced in the UI.
+    from app.services import agent_health_service
+    agent_health_service.record_level(server, data.get('permission_level'))
 
-    # Update name if provided and different
-    if data.get('name') and not server.name:
-        server.name = data['name']
+    # Replace the panel-issued placeholder name with whatever the agent
+    # reports — preferring the OS hostname over the agent's optional
+    # top-level "name" field. Once a user has renamed the server in the
+    # UI, the placeholder check fails and we leave their name alone, so
+    # re-pair after reinstall doesn't clobber renames.
+    if _is_placeholder_name(server.name):
+        reported_name = (system_info.get('hostname') if system_info else None) or data.get('name')
+        if reported_name:
+            server.name = reported_name
 
     db.session.commit()
 
-    # Construct WebSocket URL
-    ws_scheme = 'wss' if request.is_secure else 'ws'
-    ws_url = f"{ws_scheme}://{request.host}/agent"
-
+    # Security note: api_secret is returned once during registration so the agent
+    # can store it. The server-side copy is stored encrypted. The registration token
+    # is already cleared above (single-use), preventing re-registration.
     return jsonify({
         'agent_id': server.agent_id,
         'name': server.name,
         'api_key': api_key,
         'api_secret': api_secret,
-        'websocket_url': ws_url,
+        'websocket_url': _get_external_websocket_url(),
         'server_id': server.id
     })
 
@@ -402,9 +891,7 @@ def register_agent():
 @jwt_required()
 def get_server_status(server_id):
     """Get current server status and live metrics"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     is_connected = agent_registry.is_agent_connected(server_id)
 
@@ -426,21 +913,16 @@ def get_server_status(server_id):
 
 
 @servers_bp.route('/<server_id>/ping', methods=['POST'])
-@jwt_required()
+@developer_required
 def ping_server(server_id):
     """Force a ping/health check on a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    _get_operable_server(server_id)
 
     if not agent_registry.is_agent_connected(server_id):
-        return jsonify({
-            'success': False,
-            'error': 'Agent not connected'
-        })
+        raise agent_offline()
 
     # Send system:metrics command to get fresh data
-    result = agent_registry.send_command(
+    result = dispatch_agent_command(
         server_id=server_id,
         action='system:metrics',
         timeout=10.0
@@ -455,9 +937,7 @@ def ping_server(server_id):
 @jwt_required()
 def get_server_metrics(server_id):
     """Get historical metrics for a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    _get_operable_server(server_id)
 
     # Query parameters
     from_time = request.args.get('from')
@@ -470,15 +950,15 @@ def get_server_metrics(server_id):
         try:
             from_dt = datetime.fromisoformat(from_time.replace('Z', '+00:00'))
             query = query.filter(ServerMetrics.timestamp >= from_dt)
-        except:
-            pass
+        except ValueError:
+            raise ValidationError("Invalid 'from' timestamp; use ISO 8601")
 
     if to_time:
         try:
             to_dt = datetime.fromisoformat(to_time.replace('Z', '+00:00'))
             query = query.filter(ServerMetrics.timestamp <= to_dt)
-        except:
-            pass
+        except ValueError:
+            raise ValidationError("Invalid 'to' timestamp; use ISO 8601")
 
     metrics = query.order_by(ServerMetrics.timestamp.desc()).limit(limit).all()
 
@@ -496,9 +976,10 @@ def compare_server_metrics():
     if not server_ids or server_ids == ['']:
         return jsonify({'error': 'Server IDs required'}), 400
 
+    from app.services.workspace_service import WorkspaceService
     result = {}
     for server_id in server_ids:
-        server = Server.query.get(server_id)
+        server = WorkspaceService.get_accessible_server(get_current_user(), server_id)
         if not server:
             continue
 
@@ -527,8 +1008,10 @@ def compare_server_metrics():
 @jwt_required()
 def get_servers_overview():
     """Get overview of all servers health"""
-    servers = Server.query.all()
-    connected_ids = set(agent_registry.get_connected_servers())
+    from app.services.workspace_service import WorkspaceService
+    servers = WorkspaceService.accessible_servers(get_current_user())
+    metrics_by_server = latest_metrics_by_server(server.id for server in servers)
+    connected_ids = set(agent_registry.get_connected_servers()) & {s.id for s in servers}
 
     total = len(servers)
     online = len(connected_ids)
@@ -542,7 +1025,7 @@ def get_servers_overview():
         is_online = server.id in connected_ids
 
         # Get latest metrics
-        latest = server.metrics.order_by(ServerMetrics.timestamp.desc()).first()
+        latest = metrics_by_server.get(server.id)
 
         server_summary = {
             'id': server.id,
@@ -585,9 +1068,7 @@ def get_servers_overview():
 @jwt_required()
 def get_command_history(server_id):
     """Get command history for a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    _get_operable_server(server_id)
 
     limit = request.args.get('limit', 50, type=int)
 
@@ -610,18 +1091,12 @@ def get_permission_profiles():
 
 # ==================== Security Features ====================
 
-from app.utils.ip_utils import is_ip_allowed, validate_ip_pattern
-from app.models.security_alert import SecurityAlert
-from app.services.anomaly_detection_service import anomaly_detection_service
-
 
 @servers_bp.route('/<server_id>/allowed-ips', methods=['GET'])
 @jwt_required()
 def get_allowed_ips(server_id):
     """Get allowed IPs for a server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     return jsonify({
         'allowed_ips': server.allowed_ips or [],
@@ -630,7 +1105,6 @@ def get_allowed_ips(server_id):
 
 
 @servers_bp.route('/<server_id>/allowed-ips', methods=['PUT'])
-@jwt_required()
 @developer_required
 def update_allowed_ips(server_id):
     """
@@ -643,20 +1117,12 @@ def update_allowed_ips(server_id):
     - CIDR: "192.168.1.0/24"
     - Wildcards: "192.168.1.*"
     """
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
-    data = request.get_json()
+    data = json_object()
     allowed_ips = data.get('allowed_ips', [])
 
-    # Validate each IP pattern
-    errors = []
-    for ip_pattern in allowed_ips:
-        is_valid, error = validate_ip_pattern(ip_pattern)
-        if not is_valid:
-            errors.append(f"Invalid pattern '{ip_pattern}': {error}")
-
+    errors = _ip_pattern_errors(allowed_ips)
     if errors:
         return jsonify({'error': 'Invalid IP patterns', 'details': errors}), 400
 
@@ -673,9 +1139,7 @@ def update_allowed_ips(server_id):
 @jwt_required()
 def get_connection_info(server_id):
     """Get connection info for a server (current IP, connected status, etc.)"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     is_connected = agent_registry.is_agent_connected(server_id)
     agent = agent_registry.get_agent(server_id) if is_connected else None
@@ -696,7 +1160,6 @@ def get_connection_info(server_id):
 
 
 @servers_bp.route('/<server_id>/rotate-api-key', methods=['POST'])
-@jwt_required()
 @admin_required
 def rotate_api_key(server_id):
     """
@@ -705,15 +1168,10 @@ def rotate_api_key(server_id):
     This generates new credentials and sends them to the connected agent.
     The agent must acknowledge the update within 5 minutes.
     """
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    server = _get_operable_server(server_id)
 
     if not agent_registry.is_agent_connected(server_id):
-        return jsonify({
-            'error': 'Agent must be connected to rotate API key',
-            'code': 'AGENT_OFFLINE'
-        }), 400
+        raise agent_offline()
 
     # Check if there's already a pending rotation
     if server.api_key_rotation_id and server.api_key_rotation_expires:
@@ -728,7 +1186,30 @@ def rotate_api_key(server_id):
     new_api_key, new_api_secret, rotation_id = server.start_key_rotation()
     db.session.commit()
 
-    # Send credential update to agent
+    # Send credential update to agent. The agent verifies an HMAC over
+    # the new credentials computed with its *current* secret before
+    # applying the rotation, so a session-level WS auth bypass alone
+    # can't be used to silently rotate fleet credentials to attacker-
+    # controlled values. The agent expects:
+    #   hex(HMAC-SHA256("rotation_id:agent_id:new_api_key:new_api_secret",
+    #                    current_api_secret))
+    current_secret = server.get_api_secret() or ''
+    if not current_secret:
+        # Agents paired before the api_secret_encrypted column existed
+        # can't be verified. Better to fail the rotation than silently
+        # ship an unsigned credential update — operators can re-pair to
+        # establish a verifiable secret on disk.
+        return jsonify({
+            'error': 'Server has no recoverable secret on file; re-pair the agent before rotating.',
+            'code': 'NO_CURRENT_SECRET'
+        }), 409
+    payload = f'{rotation_id}:{server.agent_id}:{new_api_key}:{new_api_secret}'
+    sig = hmac.new(
+        current_secret.encode('utf-8'),
+        payload.encode('utf-8'),
+        hashlib.sha256,
+    ).hexdigest()
+
     agent = agent_registry.get_agent(server_id)
     if agent and agent_registry._socketio:
         agent_registry._socketio.emit(
@@ -737,7 +1218,8 @@ def rotate_api_key(server_id):
                 'type': 'credential_update',
                 'rotation_id': rotation_id,
                 'api_key': new_api_key,
-                'api_secret': new_api_secret
+                'api_secret': new_api_secret,
+                'hmac_sig': sig,
             },
             room=agent.socket_id,
             namespace='/agent'
@@ -755,9 +1237,7 @@ def rotate_api_key(server_id):
 @jwt_required()
 def get_server_security_alerts(server_id):
     """Get security alerts for a specific server"""
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
+    _get_operable_server(server_id)
 
     status = request.args.get('status')
     severity = request.args.get('severity')
@@ -786,7 +1266,8 @@ def get_all_security_alerts():
         status=status,
         severity=severity,
         alert_type=alert_type,
-        limit=limit
+        limit=limit,
+        visible_to=get_current_user()
     )
 
     return jsonify([a.to_dict() for a in alerts])
@@ -797,18 +1278,16 @@ def get_all_security_alerts():
 def get_security_alert_counts():
     """Get counts of security alerts by status and severity"""
     server_id = request.args.get('server_id')
-    counts = anomaly_detection_service.get_alert_counts(server_id=server_id)
+    counts = anomaly_detection_service.get_alert_counts(
+        server_id=server_id, visible_to=get_current_user())
     return jsonify(counts)
 
 
 @servers_bp.route('/security/alerts/<alert_id>/acknowledge', methods=['POST'])
-@jwt_required()
 @developer_required
 def acknowledge_alert(alert_id):
     """Acknowledge a security alert"""
-    alert = SecurityAlert.query.get(alert_id)
-    if not alert:
-        return jsonify({'error': 'Alert not found'}), 404
+    alert = _get_operable_alert(alert_id)
 
     user_id = get_jwt_identity()
     alert.acknowledge(user_id=user_id)
@@ -817,439 +1296,15 @@ def acknowledge_alert(alert_id):
 
 
 @servers_bp.route('/security/alerts/<alert_id>/resolve', methods=['POST'])
-@jwt_required()
 @developer_required
 def resolve_alert(alert_id):
     """Resolve a security alert"""
-    alert = SecurityAlert.query.get(alert_id)
-    if not alert:
-        return jsonify({'error': 'Alert not found'}), 404
+    alert = _get_operable_alert(alert_id)
 
     user_id = get_jwt_identity()
     alert.resolve(user_id=user_id)
 
     return jsonify(alert.to_dict())
-
-
-# ==================== Remote Docker Operations ====================
-
-from app.services.remote_docker_service import RemoteDockerService
-from app.services.server_metrics_service import ServerMetricsService
-from app.services.terminal_service import TerminalService
-
-
-@servers_bp.route('/available', methods=['GET'])
-@jwt_required()
-def get_available_servers():
-    """Get list of servers available for Docker operations"""
-    servers = RemoteDockerService.get_available_servers()
-    return jsonify(servers)
-
-
-@servers_bp.route('/<server_id>/docker/containers', methods=['GET'])
-@jwt_required()
-def list_remote_containers(server_id):
-    """List containers on a remote server"""
-    all_containers = request.args.get('all', 'false').lower() == 'true'
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.list_containers(server_id, all=all_containers, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500 if result.get('code') != 'AGENT_OFFLINE' else 503
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>', methods=['GET'])
-@jwt_required()
-def inspect_remote_container(server_id, container_id):
-    """Inspect a container on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.inspect_container(server_id, container_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>/start', methods=['POST'])
-@jwt_required()
-@developer_required
-def start_remote_container(server_id, container_id):
-    """Start a container on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.start_container(server_id, container_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify({'message': 'Container started'})
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>/stop', methods=['POST'])
-@jwt_required()
-@developer_required
-def stop_remote_container(server_id, container_id):
-    """Stop a container on a remote server"""
-    user_id = get_jwt_identity()
-    data = request.get_json() or {}
-    timeout = data.get('timeout')
-
-    result = RemoteDockerService.stop_container(server_id, container_id, timeout=timeout, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify({'message': 'Container stopped'})
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>/restart', methods=['POST'])
-@jwt_required()
-@developer_required
-def restart_remote_container(server_id, container_id):
-    """Restart a container on a remote server"""
-    user_id = get_jwt_identity()
-    data = request.get_json() or {}
-    timeout = data.get('timeout')
-
-    result = RemoteDockerService.restart_container(server_id, container_id, timeout=timeout, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify({'message': 'Container restarted'})
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>', methods=['DELETE'])
-@jwt_required()
-@developer_required
-def remove_remote_container(server_id, container_id):
-    """Remove a container on a remote server"""
-    user_id = get_jwt_identity()
-    force = request.args.get('force', 'false').lower() == 'true'
-    remove_volumes = request.args.get('v', 'false').lower() == 'true'
-
-    result = RemoteDockerService.remove_container(
-        server_id, container_id,
-        force=force, remove_volumes=remove_volumes,
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify({'message': 'Container removed'})
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>/stats', methods=['GET'])
-@jwt_required()
-def get_remote_container_stats(server_id, container_id):
-    """Get container stats from a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.get_container_stats(server_id, container_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-@servers_bp.route('/<server_id>/docker/containers/<container_id>/logs', methods=['GET'])
-@jwt_required()
-def get_remote_container_logs(server_id, container_id):
-    """
-    Get container logs from a remote server.
-
-    Query params:
-        tail: Number of lines (default 100, 'all' for all lines)
-        since: Show logs since timestamp
-        timestamps: Include timestamps (default true)
-    """
-    user_id = get_jwt_identity()
-    tail = request.args.get('tail', '100')
-    since = request.args.get('since')
-    timestamps = request.args.get('timestamps', 'true').lower() == 'true'
-
-    result = RemoteDockerService.get_container_logs(
-        server_id, container_id,
-        tail=tail, since=since, timestamps=timestamps,
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-@servers_bp.route('/<server_id>/docker/images', methods=['GET'])
-@jwt_required()
-def list_remote_images(server_id):
-    """List images on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.list_images(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/docker/images/pull', methods=['POST'])
-@jwt_required()
-@developer_required
-def pull_remote_image(server_id):
-    """Pull an image on a remote server"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('image'):
-        return jsonify({'error': 'Image name required'}), 400
-
-    result = RemoteDockerService.pull_image(server_id, data['image'], user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result)
-
-
-@servers_bp.route('/<server_id>/docker/images/<image_id>', methods=['DELETE'])
-@jwt_required()
-@developer_required
-def remove_remote_image(server_id, image_id):
-    """Remove an image on a remote server"""
-    user_id = get_jwt_identity()
-    force = request.args.get('force', 'false').lower() == 'true'
-
-    result = RemoteDockerService.remove_image(server_id, image_id, force=force, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify({'message': 'Image removed'})
-
-
-@servers_bp.route('/<server_id>/docker/volumes', methods=['GET'])
-@jwt_required()
-def list_remote_volumes(server_id):
-    """List volumes on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.list_volumes(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/docker/networks', methods=['GET'])
-@jwt_required()
-def list_remote_networks(server_id):
-    """List networks on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.list_networks(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/system/metrics', methods=['GET'])
-@jwt_required()
-def get_remote_system_metrics(server_id):
-    """Get system metrics from a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.get_system_metrics(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-@servers_bp.route('/<server_id>/system/info', methods=['GET'])
-@jwt_required()
-def get_remote_system_info(server_id):
-    """Get system info from a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.get_system_info(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-# ==================== Remote Docker Compose Operations ====================
-
-@servers_bp.route('/<server_id>/docker/compose/projects', methods=['GET'])
-@jwt_required()
-def list_remote_compose_projects(server_id):
-    """List compose projects on a remote server"""
-    user_id = get_jwt_identity()
-
-    result = RemoteDockerService.compose_list(server_id, user_id=user_id)
-
-    if not result.get('success'):
-        return jsonify(result), 500 if result.get('code') != 'AGENT_OFFLINE' else 503
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/docker/compose/ps', methods=['POST'])
-@jwt_required()
-def remote_compose_ps(server_id):
-    """List containers for a compose project"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_ps(
-        server_id,
-        data['project_path'],
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data', []))
-
-
-@servers_bp.route('/<server_id>/docker/compose/up', methods=['POST'])
-@jwt_required()
-@developer_required
-def remote_compose_up(server_id):
-    """Start a compose project"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_up(
-        server_id,
-        data['project_path'],
-        detach=data.get('detach', True),
-        build=data.get('build', False),
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result)
-
-
-@servers_bp.route('/<server_id>/docker/compose/down', methods=['POST'])
-@jwt_required()
-@developer_required
-def remote_compose_down(server_id):
-    """Stop a compose project"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_down(
-        server_id,
-        data['project_path'],
-        volumes=data.get('volumes', False),
-        remove_orphans=data.get('remove_orphans', True),
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result)
-
-
-@servers_bp.route('/<server_id>/docker/compose/logs', methods=['POST'])
-@jwt_required()
-def remote_compose_logs(server_id):
-    """Get logs from a compose project"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_logs(
-        server_id,
-        data['project_path'],
-        service=data.get('service'),
-        tail=data.get('tail', 100),
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result.get('data'))
-
-
-@servers_bp.route('/<server_id>/docker/compose/restart', methods=['POST'])
-@jwt_required()
-@developer_required
-def remote_compose_restart(server_id):
-    """Restart a compose project or specific service"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_restart(
-        server_id,
-        data['project_path'],
-        service=data.get('service'),
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result)
-
-
-@servers_bp.route('/<server_id>/docker/compose/pull', methods=['POST'])
-@jwt_required()
-@developer_required
-def remote_compose_pull(server_id):
-    """Pull images for a compose project"""
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('project_path'):
-        return jsonify({'error': 'project_path is required'}), 400
-
-    result = RemoteDockerService.compose_pull(
-        server_id,
-        data['project_path'],
-        service=data.get('service'),
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500
-
-    return jsonify(result)
 
 
 # ==================== Historical Metrics ====================
@@ -1262,6 +1317,7 @@ def get_server_metrics_history(server_id):
     Query params:
         period: '1h', '6h', '24h', '7d', '30d' (default: '24h')
     """
+    _get_operable_server(server_id)
     period = request.args.get('period', '24h')
 
     result = ServerMetricsService.get_server_history(server_id, period)
@@ -1277,6 +1333,7 @@ def get_server_metrics_aggregated(server_id):
         period: '24h', '7d', '30d' (default: '24h')
         aggregation: 'hourly', 'daily' (default: 'hourly')
     """
+    _get_operable_server(server_id)
     period = request.args.get('period', '24h')
     aggregation = request.args.get('aggregation', 'hourly')
 
@@ -1285,16 +1342,14 @@ def get_server_metrics_aggregated(server_id):
 
 
 @servers_bp.route('/metrics/retention', methods=['GET'])
-@jwt_required()
 @developer_required
 def get_metrics_retention_stats():
     """Get metrics retention statistics."""
-    result = ServerMetricsService.get_retention_stats()
+    result = ServerMetricsService.get_retention_stats(get_current_user())
     return jsonify(result)
 
 
 @servers_bp.route('/metrics/cleanup', methods=['POST'])
-@jwt_required()
 @developer_required
 def trigger_metrics_cleanup():
     """Trigger cleanup of old metrics data."""
@@ -1305,544 +1360,5 @@ def trigger_metrics_cleanup():
     })
 
 
-# ==================== Remote Terminal ====================
-
-@servers_bp.route('/<server_id>/terminal', methods=['POST'])
-@jwt_required()
-@developer_required
-def create_terminal_session(server_id):
-    """Create a new terminal session on a remote server.
-
-    Body:
-        cols: Terminal width (default: 80)
-        rows: Terminal height (default: 24)
-    """
-    user_id = get_jwt_identity()
-    data = request.get_json() or {}
-
-    cols = data.get('cols', 80)
-    rows = data.get('rows', 24)
-
-    result = TerminalService.create_session(
-        server_id=server_id,
-        user_id=user_id,
-        cols=cols,
-        rows=rows
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 500 if result.get('code') != 'AGENT_OFFLINE' else 503
-
-    return jsonify(result)
-
-
-@servers_bp.route('/terminal/<session_id>/input', methods=['POST'])
-@jwt_required()
-@developer_required
-def terminal_input(session_id):
-    """Send input to a terminal session.
-
-    Body:
-        data: Base64-encoded input data
-    """
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('data'):
-        return jsonify({'error': 'data is required'}), 400
-
-    result = TerminalService.send_input(
-        session_id=session_id,
-        data=data['data'],
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 400
-
-    return jsonify(result)
-
-
-@servers_bp.route('/terminal/<session_id>/resize', methods=['POST'])
-@jwt_required()
-@developer_required
-def terminal_resize(session_id):
-    """Resize a terminal session.
-
-    Body:
-        cols: New terminal width
-        rows: New terminal height
-    """
-    user_id = get_jwt_identity()
-    data = request.get_json()
-
-    if not data or not data.get('cols') or not data.get('rows'):
-        return jsonify({'error': 'cols and rows are required'}), 400
-
-    result = TerminalService.resize_session(
-        session_id=session_id,
-        cols=data['cols'],
-        rows=data['rows'],
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 400
-
-    return jsonify(result)
-
-
-@servers_bp.route('/terminal/<session_id>', methods=['DELETE'])
-@jwt_required()
-@developer_required
-def close_terminal_session(session_id):
-    """Close a terminal session."""
-    user_id = get_jwt_identity()
-
-    result = TerminalService.close_session(
-        session_id=session_id,
-        user_id=user_id
-    )
-
-    if not result.get('success'):
-        return jsonify(result), 400
-
-    return jsonify(result)
-
-
-@servers_bp.route('/terminal/sessions', methods=['GET'])
-@jwt_required()
-def list_terminal_sessions():
-    """List all terminal sessions for the current user."""
-    user_id = get_jwt_identity()
-
-    sessions = TerminalService.get_user_sessions(user_id)
-    return jsonify({
-        'sessions': sessions,
-        'count': len(sessions)
-    })
-
-
-# ==================== Installation Scripts ====================
-
-def _get_scripts_dir():
-    """Get the scripts directory path"""
-    # Go up from backend/app/api to backend, then to scripts
-    base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(__file__))))
-    return os.path.join(base_dir, 'scripts')
-
-
-@servers_bp.route('/install.sh', methods=['GET'])
-def get_install_script_linux():
-    """
-    Get the Linux installation script.
-
-    This endpoint serves the bash installation script for installing
-    the ServerKit agent on Linux systems.
-
-    Usage:
-        curl -fsSL https://your-server/api/servers/install.sh | sudo bash -s -- \\
-            --token "YOUR_TOKEN" --server "https://your-server"
-    """
-    script_path = os.path.join(_get_scripts_dir(), 'install.sh')
-
-    if not os.path.exists(script_path):
-        return jsonify({'error': 'Installation script not found'}), 404
-
-    with open(script_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    # Replace placeholder URLs with actual server URL
-    server_url = request.url_root.rstrip('/')
-    content = content.replace('https://your-serverkit.com', server_url)
-
-    return Response(
-        content,
-        mimetype='text/x-shellscript',
-        headers={
-            'Content-Disposition': 'inline; filename="install.sh"',
-            'Cache-Control': 'no-cache'
-        }
-    )
-
-
-@servers_bp.route('/install.ps1', methods=['GET'])
-def get_install_script_windows():
-    """
-    Get the Windows installation script.
-
-    This endpoint serves the PowerShell installation script for installing
-    the ServerKit agent on Windows systems.
-
-    Usage:
-        irm https://your-server/api/servers/install.ps1 | iex; \\
-            Install-ServerKitAgent -Token "YOUR_TOKEN" -Server "https://your-server"
-    """
-    script_path = os.path.join(_get_scripts_dir(), 'install.ps1')
-
-    if not os.path.exists(script_path):
-        return jsonify({'error': 'Installation script not found'}), 404
-
-    with open(script_path, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    # Replace placeholder URLs with actual server URL
-    server_url = request.url_root.rstrip('/')
-    content = content.replace('https://your-serverkit.com', server_url)
-
-    return Response(
-        content,
-        mimetype='text/plain',
-        headers={
-            'Content-Disposition': 'inline; filename="install.ps1"',
-            'Cache-Control': 'no-cache'
-        }
-    )
-
-
-@servers_bp.route('/install-instructions/<server_id>', methods=['GET'])
-@jwt_required()
-def get_install_instructions(server_id):
-    """
-    Get installation instructions for a specific server.
-
-    Returns the installation commands with the server's registration token
-    already embedded.
-    """
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
-
-    # Check if server has a valid registration token
-    if not server.registration_token_hash:
-        return jsonify({
-            'error': 'No registration token available',
-            'message': 'Generate a new token using the regenerate-token endpoint'
-        }), 400
-
-    if server.registration_token_expires and server.registration_token_expires < datetime.utcnow():
-        return jsonify({
-            'error': 'Registration token expired',
-            'message': 'Generate a new token using the regenerate-token endpoint'
-        }), 400
-
-    # Get base URL
-    base_url = request.url_root.rstrip('/')
-    api_url = f"{base_url}/api/servers"
-
-    return jsonify({
-        'linux': {
-            'one_liner': f'curl -fsSL {api_url}/install.sh | sudo bash -s -- --token "YOUR_TOKEN" --server "{base_url}"',
-            'manual': [
-                f'# Download the script',
-                f'curl -fsSL {api_url}/install.sh -o install.sh',
-                f'chmod +x install.sh',
-                f'',
-                f'# Run installation',
-                f'sudo ./install.sh --token "YOUR_TOKEN" --server "{base_url}"'
-            ]
-        },
-        'windows': {
-            'one_liner': f'irm {api_url}/install.ps1 | iex; Install-ServerKitAgent -Token "YOUR_TOKEN" -Server "{base_url}"',
-            'manual': [
-                f'# Download the script (run in PowerShell as Administrator)',
-                f'Invoke-WebRequest -Uri "{api_url}/install.ps1" -OutFile install.ps1',
-                f'',
-                f'# Run installation',
-                f'.\\install.ps1 -Token "YOUR_TOKEN" -Server "{base_url}"'
-            ]
-        },
-        'note': 'Replace YOUR_TOKEN with the registration token shown in the UI'
-    })
-
-
-# ==================== Agent Updates ====================
-
-# Cache for GitHub releases to avoid rate limiting
-_releases_cache = {
-    'data': None,
-    'expires': None
-}
-
-GITHUB_REPO = os.environ.get('SERVERKIT_GITHUB_REPO', 'jhd3197/ServerKit')
-
-
-def _get_latest_agent_release():
-    """Fetch latest agent release from GitHub with caching"""
-    now = datetime.utcnow()
-
-    # Check cache
-    if _releases_cache['data'] and _releases_cache['expires'] and _releases_cache['expires'] > now:
-        return _releases_cache['data']
-
-    try:
-        # Fetch releases from GitHub
-        response = requests.get(
-            f'https://api.github.com/repos/{GITHUB_REPO}/releases',
-            headers={'Accept': 'application/vnd.github.v3+json'},
-            timeout=10
-        )
-        response.raise_for_status()
-        releases = response.json()
-
-        # Find latest agent release
-        for release in releases:
-            if release.get('tag_name', '').startswith('agent-v'):
-                version = release['tag_name'].replace('agent-v', '')
-
-                # Build assets map
-                assets = {}
-                for asset in release.get('assets', []):
-                    name = asset['name']
-                    if 'linux-amd64' in name:
-                        assets['linux-amd64'] = asset['browser_download_url']
-                    elif 'linux-arm64' in name:
-                        assets['linux-arm64'] = asset['browser_download_url']
-                    elif 'windows-amd64' in name:
-                        assets['windows-amd64'] = asset['browser_download_url']
-                    elif name == 'checksums.txt':
-                        assets['checksums'] = asset['browser_download_url']
-
-                result = {
-                    'version': version,
-                    'tag': release['tag_name'],
-                    'published_at': release['published_at'],
-                    'release_url': release['html_url'],
-                    'assets': assets,
-                    'body': release.get('body', '')
-                }
-
-                # Cache for 5 minutes
-                _releases_cache['data'] = result
-                _releases_cache['expires'] = now + timedelta(minutes=5)
-
-                return result
-
-        return None
-
-    except Exception as e:
-        current_app.logger.error(f"Failed to fetch GitHub releases: {e}")
-        # Return cached data if available, even if expired
-        if _releases_cache['data']:
-            return _releases_cache['data']
-        return None
-
-
-@servers_bp.route('/agent/version', methods=['GET'])
-def get_agent_version():
-    """
-    Get the latest agent version information.
-
-    This endpoint is called by agents to check for updates.
-    Returns version info and download URLs for all platforms.
-    """
-    release = _get_latest_agent_release()
-
-    if not release:
-        return jsonify({
-            'error': 'Unable to fetch version information',
-            'message': 'GitHub API may be unavailable'
-        }), 503
-
-    # Get base URL for local downloads (fallback)
-    base_url = request.url_root.rstrip('/')
-
-    return jsonify({
-        'version': release['version'],
-        'published_at': release['published_at'],
-        'release_notes_url': release['release_url'],
-        'downloads': {
-            'linux-amd64': release['assets'].get('linux-amd64'),
-            'linux-arm64': release['assets'].get('linux-arm64'),
-            'windows-amd64': release['assets'].get('windows-amd64'),
-        },
-        'checksums_url': release['assets'].get('checksums'),
-        'update_available_message': f"A new version of ServerKit Agent is available: v{release['version']}"
-    })
-
-
-@servers_bp.route('/agent/version/check', methods=['POST'])
-def check_agent_version():
-    """
-    Check if an agent needs to be updated.
-
-    Called by agents with their current version to check if an update is needed.
-
-    Request body:
-    {
-        "current_version": "1.0.0",
-        "os": "linux",
-        "arch": "amd64"
-    }
-    """
-    data = request.get_json() or {}
-    current_version = data.get('current_version', '0.0.0')
-    agent_os = data.get('os', 'linux')
-    agent_arch = data.get('arch', 'amd64')
-
-    release = _get_latest_agent_release()
-
-    if not release:
-        return jsonify({
-            'update_available': False,
-            'error': 'Unable to check for updates'
-        })
-
-    latest_version = release['version']
-
-    # Compare versions (simple string comparison works for semver)
-    update_available = _compare_versions(current_version, latest_version) < 0
-
-    platform_key = f"{agent_os}-{agent_arch}"
-    download_url = release['assets'].get(platform_key)
-
-    return jsonify({
-        'update_available': update_available,
-        'current_version': current_version,
-        'latest_version': latest_version,
-        'download_url': download_url,
-        'checksums_url': release['assets'].get('checksums'),
-        'release_notes_url': release['release_url'],
-        'published_at': release['published_at']
-    })
-
-
-def _compare_versions(v1, v2):
-    """
-    Compare two semantic versions.
-    Returns: -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2
-    """
-    def parse_version(v):
-        # Remove leading 'v' if present
-        v = v.lstrip('v')
-        # Split by dots and convert to integers
-        parts = []
-        for part in v.split('.'):
-            # Handle pre-release versions like 1.0.0-beta.1
-            if '-' in part:
-                num, _ = part.split('-', 1)
-                parts.append(int(num) if num.isdigit() else 0)
-            else:
-                parts.append(int(part) if part.isdigit() else 0)
-        # Pad to at least 3 parts
-        while len(parts) < 3:
-            parts.append(0)
-        return parts
-
-    try:
-        p1 = parse_version(v1)
-        p2 = parse_version(v2)
-
-        for a, b in zip(p1, p2):
-            if a < b:
-                return -1
-            elif a > b:
-                return 1
-        return 0
-    except:
-        return 0
-
-
-@servers_bp.route('/agent/download/<os_name>/<arch>', methods=['GET'])
-def download_agent(os_name, arch):
-    """
-    Redirect to the appropriate agent download.
-
-    This endpoint redirects to the GitHub release asset for the
-    requested OS and architecture.
-    """
-    # Validate inputs
-    valid_os = ['linux', 'windows', 'darwin']
-    valid_arch = ['amd64', 'arm64']
-
-    if os_name not in valid_os:
-        return jsonify({'error': f'Invalid OS. Valid options: {valid_os}'}), 400
-
-    if arch not in valid_arch:
-        return jsonify({'error': f'Invalid architecture. Valid options: {valid_arch}'}), 400
-
-    release = _get_latest_agent_release()
-
-    if not release:
-        return jsonify({'error': 'Unable to fetch release information'}), 503
-
-    platform_key = f"{os_name}-{arch}"
-    download_url = release['assets'].get(platform_key)
-
-    if not download_url:
-        return jsonify({
-            'error': f'No release available for {os_name}-{arch}',
-            'available': list(release['assets'].keys())
-        }), 404
-
-    # Redirect to GitHub release
-    return redirect(download_url, code=302)
-
-
-@servers_bp.route('/agent/checksums', methods=['GET'])
-def get_agent_checksums():
-    """
-    Get SHA256 checksums for agent binaries.
-
-    Returns the checksums.txt content from the latest release.
-    """
-    release = _get_latest_agent_release()
-
-    if not release or not release['assets'].get('checksums'):
-        return jsonify({'error': 'Checksums not available'}), 404
-
-    try:
-        response = requests.get(release['assets']['checksums'], timeout=10)
-        response.raise_for_status()
-
-        return Response(
-            response.text,
-            mimetype='text/plain',
-            headers={
-                'Content-Disposition': 'inline; filename="checksums.txt"',
-                'X-Agent-Version': release['version']
-            }
-        )
-    except Exception as e:
-        current_app.logger.error(f"Failed to fetch checksums: {e}")
-        return jsonify({'error': 'Failed to fetch checksums'}), 503
-
-
-@servers_bp.route('/<server_id>/agent/update', methods=['POST'])
-@jwt_required()
-def trigger_agent_update(server_id):
-    """
-    Trigger an agent update on a specific server.
-
-    Sends a command to the agent to check for and install updates.
-    """
-    server = Server.query.get(server_id)
-    if not server:
-        return jsonify({'error': 'Server not found'}), 404
-
-    if not agent_registry.is_agent_connected(server_id):
-        return jsonify({
-            'success': False,
-            'error': 'Agent not connected'
-        }), 503
-
-    # Get latest version info
-    release = _get_latest_agent_release()
-    if not release:
-        return jsonify({
-            'success': False,
-            'error': 'Unable to fetch latest version'
-        }), 503
-
-    # Send update command to agent
-    result = agent_registry.send_command(
-        server_id=server_id,
-        action='agent:update',
-        params={
-            'version': release['version'],
-            'force': request.get_json().get('force', False) if request.get_json() else False
-        },
-        timeout=60.0  # Updates may take a while
-    )
-
-    return jsonify(result)
+# Area modules register their routes on servers_bp when imported.
+from app.api import servers_agents, servers_docker, servers_remote  # noqa: E402,F401

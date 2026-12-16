@@ -1,17 +1,45 @@
-import React, { useState, useEffect, useCallback } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-    Cpu, MemoryStick, HardDrive, Activity,
-    Plus, RefreshCw, Server, Zap,
-    RotateCcw, Database, Layers, Container, Globe, Code, Settings
+    ChevronDown, Grid2x2, History, Keyboard, Maximize2, Pencil, Plus,
+    RefreshCw, SlidersHorizontal, Trash2, X,
 } from 'lucide-react';
 import api from '../services/api';
+import { useAuth } from '../contexts/useAuth.js';
+import { useToast } from '../contexts/useToast.js';
 import { useMetrics } from '../hooks/useMetrics';
-import MetricsGraph from '../components/MetricsGraph';
+import useDashboardBoards from '../hooks/useDashboardBoards';
+import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from '@/components/ui/select';
+import ServerPicker from '../components/ServerPicker';
+import { SegControl } from '@/components/ds';
+import { Button } from '@/components/ui/button';
+import {
+    DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel,
+    DropdownMenuRadioGroup, DropdownMenuRadioItem, DropdownMenuSeparator, DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import ChangeBar from '../components/ds/ChangeBar';
+import ShortcutSheet from '../components/ds/ShortcutSheet';
+import EmptyState from '../components/EmptyState';
+import PluginSlot from '../components/PluginSlot';
+import { DashGrid } from '../components/dashboard/grid/DashGrid';
+import { WidgetLibrary } from '../components/dashboard/grid/WidgetLibrary';
+import { WidgetEditor } from '../components/dashboard/grid/WidgetEditor';
+import { WidgetFullscreen } from '../components/dashboard/grid/WidgetFullscreen';
+import {
+    compact, findFreeSpot, nextWidgetId, pushDown,
+} from '../components/dashboard/grid/layout';
+import { useWidgetTypes, getWidgetType } from '../components/dashboard/widgets/registry';
+import { RANGES } from '../components/dashboard/widgets/metrics';
+import { usePolling } from '@/hooks/usePolling';
+import useEditingSession from '../hooks/useEditingSession';
+import { useShortcut, useShortcutCommands } from '../hooks/useShortcut';
+import { useUnsavedChangesGuard } from '../hooks/useUnsavedChangesGuard';
+import { useTranslation } from 'react-i18next';
+import { toastError } from '@/utils/errorMessage';
+import { formatTime } from '@/utils/intl';
 
-// Refresh interval options in seconds
+// Auto-refresh choices, in seconds. 0 means "don't".
 const REFRESH_OPTIONS = [
-    { label: 'Off', value: 0 },
+    { labelKey: 'app.dashboard.off', label: 'Off', value: 0 },
     { label: '5s', value: 5 },
     { label: '10s', value: 10 },
     { label: '30s', value: 30 },
@@ -19,347 +47,684 @@ const REFRESH_OPTIONS = [
 ];
 
 const Dashboard = () => {
-    const navigate = useNavigate();
-    const { metrics, loading: metricsLoading, connected, refresh: refreshMetrics } = useMetrics(true);
-    const [apps, setApps] = useState([]);
-    const [services, setServices] = useState([]);
-    const [dbStatus, setDbStatus] = useState(null);
-    const [systemInfo, setSystemInfo] = useState(null);
-    const [loading, setLoading] = useState(true);
+    const { t } = useTranslation();
+    const { isAdmin } = useAuth();
+    const toast = useToast();
+    const widgetTypes = useWidgetTypes();
+
+    const {
+        boards, activeBoard, activeBoardId, setActiveBoardId,
+        loading: boardsLoading, error: boardsError,
+        saveActive, createBoard, renameBoard, removeBoard, resetActiveBoard,
+    } = useDashboardBoards();
+
+    // ---- board editing UI state -------------------------------------------
+    const [edit, setEdit] = useState(false);
+    const [selectedId, setSelectedId] = useState(null);
+    const [libraryOpen, setLibraryOpen] = useState(false);
+    const [fullscreen, setFullscreen] = useState(null);
+    const [renamingId, setRenamingId] = useState(null);
+    const [tvMode, setTvMode] = useState(false);
+    const [shortcutsOpen, setShortcutsOpen] = useState(false);
+    const editing = useEditingSession({ baseline: [] });
+    const {
+        canRedo, canUndo, draft: draftWidgets, isDirty,
+        redo, reset: resetEditing, save: saveEditing,
+        transaction: updateDraft, undo,
+    } = editing;
+    const shortcutCommands = useShortcutCommands();
+
+    // ---- board-wide variables ---------------------------------------------
+    const [range, setRange] = useState('1h');
+    const [tick, setTick] = useState(0);
     const [refreshInterval, setRefreshInterval] = useState(() => {
         const saved = localStorage.getItem('dashboard_refresh_interval');
-        return saved ? parseInt(saved, 10) : 10; // Default 10 seconds
+        return saved ? parseInt(saved, 10) : 10;
     });
-    const [lastUpdate, setLastUpdate] = useState(Date.now());
+
+    // ---- host identity strip ----------------------------------------------
+    const [systemInfo, setSystemInfo] = useState(null);
+    const [servers, setServers] = useState([]);
+    const [selectedServer, setSelectedServer] = useState({ id: 'local', name: 'Local (this server)' });
+    const [remoteMetrics, setRemoteMetrics] = useState(null);
+    const [remoteSystemInfo, setRemoteSystemInfo] = useState(null);
+    const isRemote = selectedServer.id !== 'local';
+    const { metrics: localMetrics, loading: metricsLoading, refresh: refreshMetrics } = useMetrics(true, refreshInterval * 1000, {
+        enabled: !isRemote,
+        autoRefresh: refreshInterval > 0,
+    });
+    const metrics = isRemote ? remoteMetrics : localMetrics;
+
+    // Uptime and clock tick locally between server samples so they don't freeze
+    // between polls; the refs stop a repeated sample from resetting the drift.
     const [localUptime, setLocalUptime] = useState(null);
     const [localTime, setLocalTime] = useState(null);
-    const lastServerUptime = React.useRef(null);
-    const lastServerTime = React.useRef(null);
-    const syncedAt = React.useRef(null);
+    const lastServerUptime = useRef(null);
+    const lastServerTime = useRef(null);
 
-    // Sync local counters when server data arrives
     useEffect(() => {
-        const serverUptime = metrics?.system?.uptime_seconds;
-        const serverTimeStr = metrics?.time?.current_time_formatted;
-        const serverTzId = metrics?.time?.timezone_id;
+        if (!edit && activeBoard) resetEditing(activeBoard.widgets || []);
+    }, [activeBoard, edit, resetEditing]);
 
-        if (serverUptime && serverUptime !== lastServerUptime.current) {
-            lastServerUptime.current = serverUptime;
-            setLocalUptime(serverUptime);
-            syncedAt.current = Date.now();
-        }
+    const closeEditing = useCallback(() => {
+        resetEditing(activeBoard?.widgets || []);
+        setEdit(false);
+        setSelectedId(null);
+        setLibraryOpen(false);
+    }, [activeBoard?.widgets, resetEditing]);
 
-        if (serverTimeStr && serverTimeStr !== lastServerTime.current) {
-            lastServerTime.current = serverTimeStr;
-            // Parse server time into a Date object
-            try {
-                const parsed = new Date(serverTimeStr);
-                if (!isNaN(parsed)) {
-                    setLocalTime(parsed);
-                    syncedAt.current = Date.now();
-                }
-            } catch {
-                // If parsing fails, try extracting just the time portion
+    const { requestLeave, guardedNavigate } = useUnsavedChangesGuard({
+        isDirty: edit && isDirty,
+        confirmOptions: {
+            title: t('common.editing.unsavedChanges', 'Unsaved changes'),
+            message: t('common.editing.unsavedChanges', 'Unsaved changes'),
+            confirmText: t('app.dashboard.discard', 'Discard'),
+        },
+        onDiscard: closeEditing,
+    });
+
+    const widgets = useMemo(
+        () => (edit ? draftWidgets : activeBoard?.widgets || []),
+        [activeBoard?.widgets, draftWidgets, edit],
+    );
+    const selectedWidget = widgets.find((w) => w.i === selectedId) || null;
+    const selectedType = getWidgetType(widgetTypes, selectedWidget?.type);
+
+    const resources = useMemo(() => ([
+        { id: 'local', labelKey: 'app.dashboard.localThisServer', label: 'Local (this server)', kind: 'panel server' },
+        ...servers
+            .filter((s) => s && s.id && s.id !== 'local')
+            .map((s) => ({ id: s.id, label: s.name || s.id, kind: 'server' })),
+    ]), [servers]);
+
+    const ctx = useMemo(() => ({
+        range,
+        tick,
+        serverVar: selectedServer.id,
+        isAdmin,
+        navigate: guardedNavigate,
+        types: widgetTypes,
+    }), [range, tick, selectedServer.id, isAdmin, guardedNavigate, widgetTypes]);
+
+    // ---- data loading ------------------------------------------------------
+    useEffect(() => {
+        api.getAvailableServers()
+            .then((data) => setServers(Array.isArray(data) ? data : []))
+            .catch(() => setServers([]));
+        api.getSystemInfo()
+            .then(setSystemInfo)
+            .catch(() => setSystemInfo(null));
+    }, []);
+
+    // The shell status bar owns the app-wide $server scope. Keep the dashboard
+    // variable in sync so changing the server at the bottom edge immediately
+    // retargets the board without another page-specific selector state.
+    useEffect(() => {
+        const applyServerScope = (serverId) => {
+            if (!serverId || serverId === 'local') {
+                setSelectedServer({ id: 'local', name: t('app.dashboard.localThisServer', 'Local (this server)') });
+                return;
             }
+            const match = servers.find((server) => String(server.id) === String(serverId));
+            if (match) setSelectedServer(match);
+        };
+        let stored = 'local';
+        try { stored = localStorage.getItem('serverkit.activeServerScope') || 'local'; } catch { /* ignore */ }
+        applyServerScope(stored);
+        const handleScope = (event) => applyServerScope(event.detail?.serverId);
+        window.addEventListener('serverkit:server-scope', handleScope);
+        return () => window.removeEventListener('serverkit:server-scope', handleScope);
+    }, [servers, t]);
+
+    const fetchRemote = useCallback(async () => {
+        if (!isRemote) return;
+        try {
+            const [m, info] = await Promise.all([
+                api.getRemoteSystemMetrics(selectedServer.id),
+                api.getRemoteSystemInfo(selectedServer.id).catch(() => null),
+            ]);
+            setRemoteMetrics(m);
+            setRemoteSystemInfo(info);
+        } catch {
+            // The identity strip degrades to placeholders; widgets report their
+            // own failures individually.
+        }
+    }, [isRemote, selectedServer.id]);
+
+    useEffect(() => {
+        if (!isRemote) {
+            setRemoteMetrics(null);
+            setRemoteSystemInfo(null);
+            return;
+        }
+        fetchRemote();
+    }, [fetchRemote, isRemote]);
+
+    usePolling(fetchRemote, refreshInterval * 1000, {
+        enabled: isRemote && refreshInterval > 0,
+        immediate: false,
+    });
+
+    // Shared scheduler pauses widget refreshes in hidden tabs.
+    usePolling(() => setTick((k) => k + 1), refreshInterval * 1000, {
+        enabled: refreshInterval > 0,
+        immediate: false,
+    });
+
+    useEffect(() => {
+        const uptime = metrics?.system?.uptime_seconds;
+        const stamp = metrics?.time?.current_time_formatted;
+        if (uptime && uptime !== lastServerUptime.current) {
+            lastServerUptime.current = uptime;
+            setLocalUptime(uptime);
+        }
+        if (stamp && stamp !== lastServerTime.current) {
+            lastServerTime.current = stamp;
+            const parsed = new Date(stamp);
+            if (!Number.isNaN(parsed.getTime())) setLocalTime(parsed);
         }
     }, [metrics?.system?.uptime_seconds, metrics?.time?.current_time_formatted]);
 
-    // Tick every second - increment uptime and time locally
+    const hasUptime = localUptime !== null;
+    const hasClock = localTime !== null;
     useEffect(() => {
-        const tick = setInterval(() => {
-            if (localUptime !== null) {
-                setLocalUptime(prev => prev + 1);
-            }
-            if (localTime !== null) {
-                setLocalTime(prev => new Date(prev.getTime() + 1000));
-            }
+        if (!hasUptime && !hasClock) return undefined;
+        const id = setInterval(() => {
+            if (hasUptime) setLocalUptime((prev) => prev + 1);
+            if (hasClock) setLocalTime((prev) => new Date(prev.getTime() + 1000));
         }, 1000);
+        return () => clearInterval(id);
+    }, [hasUptime, hasClock]);
 
-        return () => clearInterval(tick);
-    }, [localUptime !== null, localTime !== null]);
+    // ---- widget operations -------------------------------------------------
+    const addWidget = useCallback((type) => {
+        if (!edit) resetEditing(activeBoard?.widgets || []);
+        const spot = findFreeSpot(widgets, type.w, type.h);
+        const widget = {
+            i: nextWidgetId(widgets),
+            type: type.id,
+            ...spot,
+            w: type.w,
+            h: type.h,
+            cfg: JSON.parse(JSON.stringify(type.defaultCfg || {})),
+        };
+        updateDraft((list) => compact([...list, widget]));
+        setSelectedId(widget.i);
+        setLibraryOpen(false);
+        if (!edit) setEdit(true);
+    }, [activeBoard?.widgets, edit, resetEditing, updateDraft, widgets]);
 
-    // Load initial data
-    useEffect(() => {
-        loadData();
-    }, []);
+    const duplicateWidget = useCallback((widget) => {
+        if (!edit) resetEditing(activeBoard?.widgets || []);
+        const spot = findFreeSpot(widgets, widget.w, widget.h);
+        const copy = { ...JSON.parse(JSON.stringify(widget)), i: nextWidgetId(widgets), ...spot };
+        updateDraft((list) => compact([...list, copy]));
+        if (!edit) setEdit(true);
+        setSelectedId(copy.i);
+    }, [activeBoard?.widgets, edit, resetEditing, updateDraft, widgets]);
 
-    // Polling fallback when WebSocket is not connected
-    useEffect(() => {
-        if (refreshInterval > 0 && !connected) {
-            const interval = setInterval(() => {
-                refreshMetrics();
-                setLastUpdate(Date.now());
-            }, refreshInterval * 1000);
-            return () => clearInterval(interval);
+    const removeWidget = useCallback((id) => {
+        if (!edit) resetEditing(activeBoard?.widgets || []);
+        updateDraft((list) => compact(list.filter((w) => w.i !== id)));
+        if (!edit) setEdit(true);
+        setSelectedId(null);
+    }, [activeBoard?.widgets, edit, resetEditing, updateDraft]);
+
+    // The inspector can change w/h, which may overlap neighbours — re-settle.
+    const updateWidget = useCallback((next) => {
+        updateDraft(
+            (list) => pushDown(list.map((w) => (w.i === next.i ? next : w)), next),
+            { coalesceKey: `widget:${next.i}` },
+        );
+    }, [updateDraft]);
+
+    const onWidgetMenu = useCallback((action, widget) => {
+        if (action === 'config') {
+            if (!edit) resetEditing(activeBoard?.widgets || []);
+            setEdit(true);
+            setSelectedId(widget.i);
         }
-    }, [refreshInterval, connected, refreshMetrics]);
+        else if (action === 'dup') duplicateWidget(widget);
+        else if (action === 'del') removeWidget(widget.i);
+        else if (action === 'full') setFullscreen(widget);
+    }, [activeBoard?.widgets, duplicateWidget, edit, removeWidget, resetEditing]);
 
-    // Update lastUpdate when metrics change (from WebSocket)
-    useEffect(() => {
-        if (metrics) {
-            setLastUpdate(Date.now());
-        }
-    }, [metrics]);
+    // ---- edit session ------------------------------------------------------
+    const startEdit = useCallback(() => {
+        resetEditing(activeBoard?.widgets || []);
+        setEdit(true);
+    }, [activeBoard?.widgets, resetEditing]);
 
-    // Save refresh interval preference
-    const handleRefreshIntervalChange = useCallback((value) => {
-        setRefreshInterval(value);
-        localStorage.setItem('dashboard_refresh_interval', value.toString());
-    }, []);
+    const discardEdit = useCallback(async () => {
+        if (isDirty) await requestLeave();
+        else closeEditing();
+    }, [closeEditing, isDirty, requestLeave]);
 
-    async function loadData() {
+    const finishEdit = useCallback(async () => {
         try {
-            const [appsData, servicesData, dbData, sysInfoData] = await Promise.all([
-                api.getApps(),
-                api.getServicesStatus().catch(() => ({ services: [] })),
-                api.getDatabaseStatus().catch(() => null),
-                api.getSystemInfo().catch(() => null)
-            ]);
-            setApps(appsData.apps || []);
-            setServices(servicesData.services || []);
-            setDbStatus(dbData);
-            setSystemInfo(sysInfoData);
+            const savedWidgets = await saveEditing(async (draft) => {
+                const saved = await saveActive(draft);
+                return saved?.widgets || draft;
+            });
+            setEdit(false);
+            setSelectedId(null);
+            toast.success(t('app.dashboard.dashboardSaved', 'Dashboard saved'), {
+                description: t('app.dashboard.widgetsOnBoard', { count: savedWidgets.length, board: activeBoard?.name, defaultValue_one: '1 widget · {{board}}', defaultValue_other: '{{count}} widgets · {{board}}' }),
+            });
         } catch (err) {
-            console.error('Failed to load data:', err);
-        } finally {
-            setLoading(false);
+            toastError(toast, t('app.dashboard.couldNotSave', "Couldn't save the board."), err, { description: t('app.dashboard.yourLayoutIsStillHereTry', 'Your layout is still here. Try again.') });
         }
-    }
+    }, [activeBoard?.name, saveActive, saveEditing, t, toast]);
 
-    // Helper to format uptime from seconds
-    function formatUptime(seconds) {
-        if (!seconds) return { days: 0, hours: 0, minutes: 0 };
-        const days = Math.floor(seconds / 86400);
-        const hours = Math.floor((seconds % 86400) / 3600);
-        const minutes = Math.floor((seconds % 3600) / 60);
-        return { days, hours, minutes };
-    }
+    useShortcut({
+        id: 'dashboard-undo',
+        label: t('common.editing.undo', 'Undo'),
+        group: 'dashboard',
+        keys: [{ key: 'z', ctrlOrMeta: true }],
+        enabled: edit && canUndo,
+        priority: 50,
+        handler: undo,
+    });
+    useShortcut({
+        id: 'dashboard-redo',
+        label: t('common.editing.redo', 'Redo'),
+        group: 'dashboard',
+        keys: [
+            { key: 'z', ctrlOrMeta: true, shift: true },
+            { key: 'y', ctrlOrMeta: true },
+        ],
+        enabled: edit && canRedo,
+        priority: 50,
+        handler: redo,
+    });
+    useShortcut({
+        id: 'dashboard-save',
+        label: t('common.actions.done', 'Done'),
+        group: 'dashboard',
+        keys: [{ key: 'Enter', ctrlOrMeta: true }],
+        enabled: edit && isDirty && editing.saveState !== 'saving',
+        priority: 50,
+        handler: finishEdit,
+    });
+    useShortcut({
+        id: 'dashboard-delete-widget',
+        keys: [{ key: 'Delete' }, { key: 'Backspace' }],
+        enabled: edit && Boolean(selectedId),
+        priority: 40,
+        handler: () => removeWidget(selectedId),
+    });
+    useShortcut({
+        id: 'dashboard-clear-selection',
+        keys: [{ key: 'Escape' }],
+        enabled: tvMode || Boolean(selectedId),
+        priority: 40,
+        handler: () => {
+            if (tvMode) setTvMode(false);
+            else setSelectedId(null);
+        },
+    });
+    useShortcut({
+        id: 'dashboard-shortcut-sheet',
+        label: t('app.fileManager.keyboardShortcuts', 'Keyboard shortcuts'),
+        group: 'dashboard',
+        keys: [{ key: '?', shift: true }],
+        priority: 30,
+        handler: () => setShortcutsOpen(true),
+    });
 
-    function getStatusClass(status) {
-        switch (status) {
-            case 'running': return 'status-active';
-            case 'stopped': return 'status-stopped';
-            case 'error': return 'status-error';
-            default: return 'status-warning';
+    useEffect(() => {
+        if (selectedId && !widgets.some((widget) => widget.i === selectedId)) {
+            setSelectedId(null);
         }
-    }
+    }, [selectedId, widgets]);
 
-    function getStackIcon(type) {
-        switch (type) {
-            case 'docker': return <Container size={16} />;
-            case 'wordpress':
-            case 'php': return <Code size={16} />;
-            case 'flask':
-            case 'django': return <Layers size={16} />;
-            default: return <Globe size={16} />;
+    const handleReset = async () => {
+        try {
+            const board = await resetActiveBoard();
+            resetEditing(board?.widgets || []);
+            toast.info(t('app.dashboard.resetToTheShippedLayout', 'Reset to the shipped layout'), { description: activeBoard?.name });
+        } catch (err) {
+            toastError(toast, t('app.dashboard.couldNotReset', "Couldn't reset the board."), err, { description: t('app.dashboard.thisBoardHasNoShippedDefault', 'This board has no shipped default.') });
         }
-    }
+    };
 
-    // Get uptime from local ticking counter (synced with server)
-    const uptimeFormatted = formatUptime(localUptime ?? metrics?.system?.uptime_seconds);
-    // Fallback to systemInfo for static data, prefer metrics.system for live data
-    const hostname = metrics?.system?.hostname || systemInfo?.hostname || 'server';
-    const kernelVersion = metrics?.system?.kernel || systemInfo?.kernel || '-';
-    const ipAddress = metrics?.system?.ip_address || systemInfo?.ip_address || '-';
-    const serverTime = metrics?.time;
+    const leaveEditor = useCallback(async () => {
+        if (!edit) return true;
+        if (isDirty) return requestLeave();
+        closeEditing();
+        return true;
+    }, [closeEditing, edit, isDirty, requestLeave]);
 
-    // Format the local ticking clock
+    const handleBoardSwitch = useCallback(async (boardId) => {
+        if (boardId === activeBoardId) return;
+        if (!await leaveEditor()) return;
+        setActiveBoardId(boardId);
+        setSelectedId(null);
+    }, [activeBoardId, leaveEditor, setActiveBoardId]);
+
+    const handleCreateBoard = useCallback(async () => {
+        if (!await leaveEditor()) return;
+        const board = await createBoard();
+        setRenamingId(board.id);
+    }, [createBoard, leaveEditor]);
+
+    const handleRemoveBoard = useCallback(async (boardId) => {
+        if (!await leaveEditor()) return;
+        await removeBoard(boardId);
+    }, [leaveEditor, removeBoard]);
+
+    const handleServerChange = (serverId, row) => {
+        const server = row
+            || servers.find((s) => String(s.id) === String(serverId))
+            || { id: 'local', name: 'Local (this server)' };
+        setSelectedServer(server);
+        lastServerUptime.current = null;
+        lastServerTime.current = null;
+        setLocalUptime(null);
+        setLocalTime(null);
+    };
+
+    const handleRefreshIntervalChange = (value) => {
+        setRefreshInterval(value);
+        localStorage.setItem('dashboard_refresh_interval', String(value));
+    };
+
+    // ---- derived display ---------------------------------------------------
+    // IP, kernel and uptime used to live in a header strip above the board.
+    // That strip is gone — the controls are one row now — and those facts are
+    // the Host details widget, which can be placed, sized and pointed at
+    // whichever server you like. The clock is its own widget for the same
+    // reason. Only what the bar itself still needs is derived here.
+    const activeSysInfo = isRemote ? remoteSystemInfo : systemInfo;
+    const hostname = metrics?.system?.hostname || activeSysInfo?.hostname || 'server';
+    const isConnected = isRemote ? !!remoteMetrics : !!localMetrics;
     const displayTime = localTime
-        ? localTime.toLocaleTimeString('en-US', { hour12: false })
-        : serverTime?.current_time_formatted?.split(' ')[1] || '--:--:--';
+        ? formatTime(localTime, { parts: { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false } })
+        : metrics?.time?.current_time_formatted?.split(' ')[1] || '--:--:--';
 
-    if (loading && metricsLoading) {
-        return <div className="loading">Loading dashboard...</div>;
+    if (boardsLoading && metricsLoading) {
+        return <EmptyState loading loadingVariant="chart" title={t('app.dashboard.loadingDashboard', 'Loading dashboard…')} />;
     }
 
+    const grid = (
+        <DashGrid
+            widgets={widgets}
+            edit={edit}
+            selectedId={selectedId}
+            onSelect={setSelectedId}
+            onChange={(next) => updateDraft(next)}
+            ctx={ctx}
+            onWidgetMenu={onWidgetMenu}
+        />
+    );
+
+    // TV mode: the board, a clock and nothing else — for a wall display.
+    if (tvMode) {
+        return (
+            <div className="skw-tv">
+                <div className="skw-tv__bar">
+                    <span className="skw-tv__name">{activeBoard?.name}</span>
+                    <span className={`conn-status conn-status--${isConnected ? 'live' : 'down'}`} role="status">
+                        <span className="conn-status__dot" aria-hidden="true"></span>
+                        {isConnected ? t('app.dashboard.live', 'Live') : t('app.dashboard.reconnecting', 'Reconnecting')}
+                    </span>
+                    <span className="skw-tv__meta">
+                        {selectedServer.name} · {range} {t('app.dashboard.refresh', '· refresh')} {refreshInterval ? `${refreshInterval}s` : 'off'}
+                    </span>
+                    <span className="skw-tv__clock">{displayTime}</span>
+                    <Button variant="unstyled" type="button" className="btn btn-outline btn-sm" onClick={() => setTvMode(false)}>
+                        <X size={14} /> {t('app.dashboard.exit', 'Exit')}
+                    </Button>
+                </div>
+                <div className="skw-tv__body">{grid}</div>
+            </div>
+        );
+    }
+
+    // The widget editor is a drawer over the board now, not a docked panel, so
+    // the page no longer reserves a right-hand gutter for it.
     return (
-        <div className="dashboard-page">
-            {/* Top Bar */}
-            <div className="top-bar">
-                <div className="server-identity">
-                    <h1>
-                        <span className={`status-dot-live ${connected ? '' : 'disconnected'}`}></span>
-                        {hostname}
-                    </h1>
-                    <div className="server-details">
-                        <span>IP: {ipAddress}</span>
-                        <span className="detail-separator">|</span>
-                        <span>KERNEL: {kernelVersion}</span>
-                        <span className="detail-separator">|</span>
-                        <span>UPTIME: {uptimeFormatted.days}d {String(uptimeFormatted.hours).padStart(2, '0')}h {String(uptimeFormatted.minutes).padStart(2, '0')}m</span>
-                    </div>
-                </div>
-                <div className="top-bar-right">
-                    <div className="clock-widget">
-                        <span className="clock-time">{displayTime}</span>
-                        <span className="clock-zone">{serverTime?.timezone_id || 'UTC'}</span>
-                    </div>
-                    <div className="refresh-control">
-                        <button
-                            className="btn-refresh"
-                            onClick={() => { refreshMetrics(); loadData(); }}
-                            title="Refresh now"
-                        >
-                            <RefreshCw size={14} />
-                        </button>
-                        <select
-                            value={refreshInterval}
-                            onChange={(e) => handleRefreshIntervalChange(parseInt(e.target.value, 10))}
-                            className="refresh-select"
-                            title="Auto-refresh interval"
-                        >
-                            {REFRESH_OPTIONS.map(opt => (
-                                <option key={opt.value} value={opt.value}>{opt.label}</option>
-                            ))}
-                        </select>
-                    </div>
-                </div>
-            </div>
+        <div className="page-container dashboard-page">
+            {/* Extension slot: widgets contributed to the top of the dashboard */}
+            <PluginSlot name="dashboard.top" />
 
-            {/* Grid Container */}
-            <div className="grid-container">
-                {/* Metric Tiles */}
-                <div className="metric-tile">
-                    <div className="tile-head">
-                        <span className="tile-title">CPU</span>
-                        <Zap size={16} className="tile-icon cpu" />
-                    </div>
-                    <div className="tile-val">{(metrics?.cpu?.percent || 0).toFixed(1)}%</div>
-                    <div className="tile-sub">
-                        <span>Cores: {metrics?.cpu?.count_logical || 0}</span>
-                        <span className={metrics?.cpu?.percent > 50 ? 'trend-up' : 'trend-down'}>
-                            {metrics?.cpu?.percent > 50 ? '▲' : '▼'} {Math.abs(metrics?.cpu?.percent - 50).toFixed(0)}%
-                        </span>
-                    </div>
-                </div>
-
-                <div className="metric-tile">
-                    <div className="tile-head">
-                        <span className="tile-title">RAM</span>
-                        <Database size={16} className="tile-icon memory" />
-                    </div>
-                    <div className="tile-val">{metrics?.memory?.ram?.used_human || '0 GB'}</div>
-                    <div className="tile-sub">
-                        <span>Total: {metrics?.memory?.ram?.total_human || '0 GB'}</span>
-                        <span>Cached: {metrics?.memory?.ram?.cached_human || '0 GB'}</span>
-                    </div>
-                </div>
-
-                <div className="metric-tile">
-                    <div className="tile-head">
-                        <span className="tile-title">Network</span>
-                        <Activity size={16} className="tile-icon network" />
-                    </div>
-                    <div className="tile-val">
-                        {metrics?.network?.io?.bytes_sent_human || '0 B'}
-                        <span className="tile-val-unit">sent</span>
-                    </div>
-                    <div className="tile-sub">
-                        <span>In: {metrics?.network?.io?.bytes_recv_human || '0 B'}</span>
-                        <span>Out: {metrics?.network?.io?.bytes_sent_human || '0 B'}</span>
-                    </div>
-                </div>
-
-                <div className="metric-tile">
-                    <div className="tile-head">
-                        <span className="tile-title">Disk</span>
-                        <HardDrive size={16} className="tile-icon disk" />
-                    </div>
-                    <div className="tile-val">
-                        {(metrics?.disk?.partitions?.[0]?.percent || 0).toFixed(1)}%
-                        <span className="tile-val-unit">used</span>
-                    </div>
-                    <div className="tile-sub">
-                        <span>Used: {metrics?.disk?.partitions?.[0]?.used_human || '0 GB'}</span>
-                        <span>Free: {metrics?.disk?.partitions?.[0]?.free_human || '0 GB'}</span>
-                    </div>
-                </div>
-
-                {/* Chart Panel */}
-                <div className="chart-panel">
-                    <MetricsGraph timezone={serverTime?.timezone_id} />
-                </div>
-
-                {/* Spec Panel */}
-                <div className="spec-panel">
-                    <h3 className="spec-panel-title">Quick Actions</h3>
-                    <button className="btn-action" onClick={() => navigate('/docker')}>
-                        <span>Restart Services</span>
-                        <span>►</span>
-                    </button>
-                    <button className="btn-action" onClick={() => navigate('/databases')}>
-                        <span>Clear Cache</span>
-                        <span><Zap size={14} /></span>
-                    </button>
-                    <button className="btn-action" onClick={() => navigate('/ssl')}>
-                        <span>Rotate SSL Certs</span>
-                        <span><RotateCcw size={14} /></span>
-                    </button>
-
-                    <h3 className="spec-panel-title" style={{ marginTop: '1.5rem' }}>Hardware Specs</h3>
-                    <div className="spec-row">
-                        <span className="spec-label">Processor</span>
-                        <span className="spec-data">{systemInfo?.cpu?.model || 'N/A'}</span>
-                    </div>
-                    <div className="spec-row">
-                        <span className="spec-label">Architecture</span>
-                        <span className="spec-data">{systemInfo?.cpu?.architecture || 'N/A'}</span>
-                    </div>
-                    <div className="spec-row">
-                        <span className="spec-label">Swap Memory</span>
-                        <span className="spec-data">{metrics?.memory?.swap?.total_human || 'N/A'}</span>
-                    </div>
-                </div>
-
-                {/* Process Table */}
-                <div className="table-panel">
-                    <div className="table-header">
-                        <span>Active Processes / Containers</span>
-                        <button className="btn btn-sm btn-secondary" onClick={loadData}>
-                            <RefreshCw size={14} />
-                        </button>
-                    </div>
-                    <table className="data-table">
-                        <thead>
-                            <tr>
-                                <th>ID</th>
-                                <th>Name</th>
-                                <th>Type</th>
-                                <th>Status</th>
-                                <th>Domain</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {apps.length === 0 ? (
-                                <tr>
-                                    <td colSpan="5" style={{ textAlign: 'center', color: 'var(--text-tertiary)' }}>
-                                        No applications found
-                                    </td>
-                                </tr>
-                            ) : (
-                                apps.slice(0, 6).map(app => (
-                                    <tr key={app.id} onClick={() => navigate(`/apps/${app.id}`)} style={{ cursor: 'pointer' }}>
-                                        <td>{app.id}</td>
-                                        <td>
-                                            <div className="app-name-cell">
-                                                <span className="app-icon-mini">{getStackIcon(app.app_type)}</span>
-                                                {app.name}
-                                            </div>
-                                        </td>
-                                        <td>{app.app_type}</td>
-                                        <td>
-                                            <span className={`badge badge-${app.status === 'running' ? 'running' : 'warning'}`}>
-                                                {app.status?.toUpperCase()}
+            {/* Board tabs + board-wide controls */}
+            <div className="skw-bar">
+                {/* One selector for every dashboard, however many there are: a
+                    row of tabs wrapped the bar onto a second line and only got
+                    longer with each board. */}
+                <div className="skw-boardpick">
+                    {renamingId === activeBoardId && activeBoard ? (
+                        <input
+                            className="skw-rename"
+                            autoFocus
+                            aria-label={t('app.dashboard.dashboardName', 'Dashboard name')}
+                            defaultValue={activeBoard.name}
+                            onBlur={(e) => {
+                                renameBoard(activeBoard.id, e.target.value.trim() || activeBoard.name);
+                                setRenamingId(null);
+                            }}
+                            onKeyDown={(e) => {
+                                if (e.key === 'Enter') e.target.blur();
+                                if (e.key === 'Escape') setRenamingId(null);
+                            }}
+                        />
+                    ) : (
+                        <DropdownMenu>
+                            <DropdownMenuTrigger asChild>
+                                <Button
+                                    variant="unstyled"
+                                    type="button"
+                                    className="skw-barbtn skw-boardpick__btn"
+                                    aria-label={t('app.dashboard.switchDashboard', 'Switch dashboard')}
+                                >
+                                    <Grid2x2 size={14} aria-hidden="true" />
+                                    <span className="skw-boardpick__name">{activeBoard?.name}</span>
+                                    <span className="skw-boardpick__count">{widgets.length}</span>
+                                    <ChevronDown size={14} aria-hidden="true" />
+                                </Button>
+                            </DropdownMenuTrigger>
+                            <DropdownMenuContent align="start" className="skw-boardpick__menu">
+                                <DropdownMenuLabel>{t('app.dashboard.dashboards', 'Dashboards')}</DropdownMenuLabel>
+                                <DropdownMenuRadioGroup
+                                    value={String(activeBoardId)}
+                                    onValueChange={(value) => {
+                                        const next = boards.find((board) => String(board.id) === value);
+                                        if (next) handleBoardSwitch(next.id);
+                                    }}
+                                >
+                                    {boards.map((board) => (
+                                        <DropdownMenuRadioItem key={board.id} value={String(board.id)}>
+                                            <span className="skw-boardpick__name">{board.name}</span>
+                                            <span className="skw-boardpick__count">
+                                                {board.id === activeBoardId ? widgets.length : (board.widgets || []).length}
                                             </span>
-                                        </td>
-                                        <td>{app.domains?.[0]?.name || '-'}</td>
-                                    </tr>
-                                ))
-                            )}
-                        </tbody>
-                    </table>
+                                        </DropdownMenuRadioItem>
+                                    ))}
+                                </DropdownMenuRadioGroup>
+                                <DropdownMenuSeparator />
+                                <DropdownMenuItem onClick={handleCreateBoard}>
+                                    <Plus size={14} /> {t('app.dashboard.newDashboard', 'New dashboard')}
+                                </DropdownMenuItem>
+                                {edit && activeBoard && (
+                                    <>
+                                        <DropdownMenuItem onClick={() => setRenamingId(activeBoard.id)}>
+                                            <Pencil size={14} /> {t('app.dashboard.renameDashboard', 'Rename dashboard')}
+                                        </DropdownMenuItem>
+                                        {boards.length > 1 && (
+                                            <DropdownMenuItem className="text-destructive" onClick={() => handleRemoveBoard(activeBoard.id)}>
+                                                <Trash2 size={14} /> {t('app.dashboard.deleteDashboard', 'Delete dashboard')}
+                                            </DropdownMenuItem>
+                                        )}
+                                    </>
+                                )}
+                            </DropdownMenuContent>
+                        </DropdownMenu>
+                    )}
+                </div>
+
+                <div className="skw-bar__ctl">
+                    {/* Which machine the board's $server variable points at.
+                        A chevron opening a menu of one is noise, so with a
+                        single host this is a plain readout. */}
+                    {servers.length < 2 ? (
+                        <span className="skw-varpick skw-varpick--static">
+                            <span className="skw-varpick__k">server</span>
+                            <span className="skw-varpick__v">{hostname}</span>
+                        </span>
+                    ) : (
+                        <ServerPicker
+                            value={selectedServer.id}
+                            onChange={handleServerChange}
+                            label={t('app.dashboard.switchServer', 'Switch server')}
+                            className="skw-serverpick"
+                        />
+                    )}
+                    <SegControl
+                        options={RANGES.map(([value, label]) => ({ value, label }))}
+                        value={range}
+                        onChange={setRange}
+                        aria-label={t('app.dashboard.timeRange', 'Time range')}
+                    />
+                    <Select
+                        value={String(refreshInterval)}
+                        onValueChange={(value) => handleRefreshIntervalChange(parseInt(value, 10))}
+                    >
+                        <SelectTrigger
+                            className="skw-refresh-trigger"
+                            title={t('app.dashboard.autoRefreshInterval', 'Auto-refresh interval')}
+                            aria-label={t('app.dashboard.autoRefreshInterval', 'Auto-refresh interval')}
+                        >
+                            <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                            {REFRESH_OPTIONS.map((opt) => (
+                                <SelectItem key={opt.value} value={String(opt.value)}>↻ {opt.label}</SelectItem>
+                            ))}
+                        </SelectContent>
+                    </Select>
+                    <Button variant="unstyled"
+                        type="button"
+                        className="skw-iconbtn"
+                        title={t('app.dashboard.refreshNow', 'Refresh now')}
+                        aria-label={t('app.dashboard.refreshNow', 'Refresh now')}
+                        onClick={() => { setTick((k) => k + 1); if (isRemote) fetchRemote(); else refreshMetrics(); }}
+                    >
+                        <RefreshCw size={15} />
+                    </Button>
+                    <Button variant="unstyled"
+                        type="button"
+                        className="skw-iconbtn"
+                        title={t('app.dashboard.tvMode', 'TV mode')}
+                        aria-label={t('app.dashboard.tvMode', 'TV mode')}
+                        onClick={() => setTvMode(true)}
+                    >
+                        <Maximize2 size={15} />
+                    </Button>
+                    {edit ? (
+                        <>
+                            <Button variant="unstyled" type="button" className="skw-barbtn" onClick={() => setLibraryOpen(true)}>
+                                <Plus size={14} /> {t('app.dashboard.addWidget', 'Add widget')}
+                            </Button>
+                            <Button
+                                type="button"
+                                variant="ghost"
+                                size="icon"
+                                className="skw-iconbtn"
+                                onClick={() => setShortcutsOpen(true)}
+                                title={t('app.fileManager.keyboardShortcuts', 'Keyboard shortcuts')}
+                                aria-label={t('app.fileManager.keyboardShortcuts', 'Keyboard shortcuts')}
+                            >
+                                <Keyboard size={14} />
+                            </Button>
+                            <Button variant="unstyled"
+                                type="button"
+                                className="skw-iconbtn"
+                                onClick={handleReset}
+                                title={t('app.dashboard.restoreTheShippedLayout', 'Restore the shipped layout')}
+                                aria-label={t('app.dashboard.restoreTheShippedLayout', 'Restore the shipped layout')}
+                            >
+                                <History size={14} />
+                            </Button>
+                        </>
+                    ) : (
+                        <Button variant="unstyled" type="button" className="skw-barbtn" onClick={startEdit}>
+                            <SlidersHorizontal size={14} /> {t('common.actions.edit', 'Edit')}
+                        </Button>
+                    )}
                 </div>
             </div>
+
+            {boardsError && <div className="skw-hint skw-hint--error">{boardsError}</div>}
+
+            {edit && (
+                <div className="skw-hint">
+                    <Grid2x2 size={13} aria-hidden="true" /> {t('app.dashboard.dragHeadersToMoveDragThe', 'Drag headers to move · drag the corner to resize · click a widget to configure it')}{selectedId ? ` · ${t('app.dashboard.deleteRemovesIt', 'Delete removes it')}` : ''}
+                </div>
+            )}
+
+            {widgets.length === 0 ? (
+                <div className="skw-empty-board">
+                    <div className="skw-empty-board__title">{activeBoard?.name
+                        ? t('app.dashboard.buildBoardName', 'Build "{{name}}"', { name: activeBoard.name })
+                        : t('app.dashboard.buildThisDashboard', 'Build this dashboard')}</div>
+                    <div className="skw-empty-board__desc">
+                        {t('app.dashboard.thisBoardHasNoWidgetsYet', 'This board has no widgets yet. Add one, or restore the layout it shipped with.')}
+                    </div>
+                    <div className="skw-empty-board__acts">
+                        <Button variant="unstyled"
+                            type="button"
+                            className="btn btn-primary btn-sm"
+                            onClick={() => { startEdit(); setLibraryOpen(true); }}
+                        >
+                            <Plus size={14} /> {t('app.dashboard.addAWidget', 'Add a widget')}
+                        </Button>
+                        {activeBoard?.slug && (
+                            <Button variant="unstyled" type="button" className="btn btn-outline btn-sm" onClick={handleReset}>
+                                <History size={14} /> {t('app.dashboard.restoreDefaultLayout', 'Restore default layout')}
+                            </Button>
+                        )}
+                    </div>
+                </div>
+            ) : grid}
+
+            {edit && (
+                <ChangeBar session={editing} onDiscard={discardEdit} onSave={finishEdit} />
+            )}
+
+            {libraryOpen && (
+                <WidgetLibrary
+                    types={widgetTypes}
+                    onAdd={addWidget}
+                    onClose={() => setLibraryOpen(false)}
+                />
+            )}
+            {edit && selectedWidget && (
+                <WidgetEditor
+                    widget={selectedWidget}
+                    type={selectedType}
+                    resources={resources}
+                    ctx={ctx}
+                    onChange={updateWidget}
+                    onClose={() => setSelectedId(null)}
+                    onDuplicate={() => duplicateWidget(selectedWidget)}
+                    onRemove={() => removeWidget(selectedWidget.i)}
+                />
+            )}
+            {fullscreen && (
+                <WidgetFullscreen
+                    widget={fullscreen}
+                    type={getWidgetType(widgetTypes, fullscreen.type)}
+                    ctx={ctx}
+                    onClose={() => setFullscreen(null)}
+                />
+            )}
+            <ShortcutSheet
+                open={shortcutsOpen}
+                onClose={() => setShortcutsOpen(false)}
+                title={t('app.fileManager.keyboardShortcuts', 'Keyboard shortcuts')}
+                commands={shortcutCommands}
+            />
         </div>
     );
 };

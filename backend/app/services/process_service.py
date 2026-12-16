@@ -3,6 +3,8 @@ import subprocess
 import platform
 from typing import List, Dict, Optional
 
+from app.utils.system import run_checked, run_privileged, unit_is_active
+
 
 class ProcessService:
     """Service for process and service management."""
@@ -69,7 +71,9 @@ class ProcessService:
                     'cmdline': proc.cmdline(),
                     'cwd': proc.cwd() if hasattr(proc, 'cwd') else None,
                     'num_threads': proc.num_threads(),
-                    'connections': len(proc.connections()) if hasattr(proc, 'connections') else 0
+                    # psutil 6 renamed connections() and will remove the old name.
+                    'connections': len((getattr(proc, 'net_connections', None)
+                                        or proc.connections)())
                 }
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             return None
@@ -92,9 +96,104 @@ class ProcessService:
         except psutil.AccessDenied:
             return {'success': False, 'error': f'Access denied to kill process {pid}'}
 
+    # Properties fetched per unit. Id is what the name actually resolves to,
+    # so two aliases of one unit collapse into a single row.
+    _SHOW_PROPERTIES = ('Id', 'LoadState', 'ActiveState', 'MainPID')
+
+    @classmethod
+    def _systemd_unit_states(cls, units: List[str]) -> Dict[str, Dict[str, str]]:
+        """``systemctl show`` output for *units*, keyed by the requested name.
+
+        One subprocess for the whole list rather than one per unit: this backs
+        a polled list, and MONITORED_SERVICES is long. systemctl emits one
+        property block per unit, in argument order, separated by blank lines.
+        Returns ``{}`` on anything unexpected so the caller can fall back
+        instead of reporting a wrong state.
+        """
+        cmd = ['systemctl', 'show', *units]
+        cmd += [f'--property={p}' for p in cls._SHOW_PROPERTIES]
+        result = run_checked(cmd, timeout=15)
+        if not result['success']:
+            return {}
+
+        blocks: List[Dict[str, str]] = []
+        current: Dict[str, str] = {}
+        for line in result['output'].splitlines():
+            line = line.strip()
+            if not line:
+                if current:
+                    blocks.append(current)
+                    current = {}
+                continue
+            key, _, value = line.partition('=')
+            current[key] = value
+        if current:
+            blocks.append(current)
+
+        # Index-matched by contract; if the block count disagrees the parse is
+        # not trustworthy and the caller falls back rather than guessing.
+        if len(blocks) != len(units):
+            return {}
+        return dict(zip(units, blocks))
+
     @classmethod
     def get_services_status(cls) -> List[Dict]:
-        """Get status of monitored services."""
+        """Status of the monitored services, as systemd sees them.
+
+        This used to substring-match psutil process names, which disagreed
+        with control_service() -- which acts through systemctl -- in both
+        directions. `mysql` matched the process `mysqld`, so a MariaDB box
+        whose unit is `mariadb` showed a running `mysql` row whose
+        start/stop/restart buttons systemctl could not honour; `docker`
+        matched `dockerd` and `redis` matched `redis-server`, listing the same
+        daemon two and three times; and any unrelated process whose name
+        merely contained a service name (say `php-fpm` inside a build script's
+        command) reported that service up. Asking systemd directly means the
+        list cannot claim a state the buttons are unable to act on.
+
+        Units the host does not have are dropped rather than listed as
+        stopped: MONITORED_SERVICES deliberately carries several spellings of
+        the same daemon so that whichever one a distro uses is found, and
+        showing all of them as stopped was noise. Aliases that resolve to one
+        unit collapse to a single row.
+        """
+        if platform.system() != 'Linux':
+            return cls._process_name_status()
+
+        states = cls._systemd_unit_states(cls.MONITORED_SERVICES)
+        if not states:
+            return cls._process_name_status()
+
+        services = []
+        seen_units = set()
+        for name in cls.MONITORED_SERVICES:
+            info = states.get(name) or {}
+            if info.get('LoadState') != 'loaded':
+                continue
+            unit_id = info.get('Id') or name
+            if unit_id in seen_units:
+                continue
+            seen_units.add(unit_id)
+            try:
+                pid = int(info.get('MainPID') or 0) or None
+            except ValueError:
+                pid = None
+            services.append({
+                'name': name,
+                'status': 'running' if info.get('ActiveState') == 'active' else 'stopped',
+                'pid': pid,
+            })
+        return services
+
+    @classmethod
+    def _process_name_status(cls) -> List[Dict]:
+        """Legacy process-name heuristic, kept for hosts without systemd.
+
+        Only reached off Linux (a Windows/macOS dev box) or when systemctl
+        cannot be queried at all. It matches loosely and can report a service
+        as running on a coincidental process name -- which is precisely why it
+        is no longer the Linux path.
+        """
         services = []
         running_procs = {p.name().lower(): p for p in psutil.process_iter(['name', 'pid'])}
 
@@ -129,13 +228,15 @@ class ProcessService:
         try:
             if system == 'Linux':
                 # Try systemctl first (systemd)
-                cmd = ['sudo', 'systemctl', action, service_name]
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                result = run_privileged(
+                    ['systemctl', action, service_name], timeout=30
+                )
 
                 if result.returncode != 0:
                     # Fall back to service command
-                    cmd = ['sudo', 'service', service_name, action]
-                    result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                    result = run_privileged(
+                        ['service', service_name, action], timeout=30
+                    )
 
                 if result.returncode == 0:
                     return {'success': True, 'message': f'Service {service_name} {action} successful'}
@@ -149,15 +250,17 @@ class ProcessService:
                     action_map = {'start': 'start', 'stop': 'stop', 'restart': 'restart'}
                     cmd = ['net', action_map.get(action, action), service_name]
 
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+                result = run_checked(cmd, timeout=30)
                 return {
-                    'success': result.returncode == 0,
-                    'message': result.stdout if result.returncode == 0 else result.stderr
+                    'success': result['success'],
+                    'message': result['output'] if result['success'] else result['error']
                 }
 
             else:
                 return {'success': False, 'error': f'Unsupported platform: {system}'}
 
+        except FileNotFoundError:
+            return {'success': False, 'error': 'systemctl/service command not found'}
         except subprocess.TimeoutExpired:
             return {'success': False, 'error': 'Command timed out'}
         except Exception as e:
@@ -165,22 +268,43 @@ class ProcessService:
 
     @classmethod
     def get_service_logs(cls, service_name: str, lines: int = 100) -> Dict:
-        """Get recent logs for a service."""
-        system = platform.system()
+        """Get recent logs for a service via LogService fallback chain."""
+        from app.services.log_service import LogService
+        return LogService.get_journalctl_logs(unit=service_name, lines=lines)
 
-        try:
-            if system == 'Linux':
-                # Use journalctl for systemd services
-                cmd = ['sudo', 'journalctl', '-u', service_name, '-n', str(lines), '--no-pager']
-                result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    @classmethod
+    def get_systemd_unit_status(cls, unit_name: str) -> Dict:
+        """Check whether a systemd unit is active — via ``unit_is_active``.
 
-                if result.returncode == 0:
-                    return {'success': True, 'logs': result.stdout}
-                else:
-                    return {'success': False, 'error': result.stderr}
+        The probe itself was re-inlined in four other services; this keeps the
+        dict shape its own callers read and lets one implementation answer.
+        """
+        if platform.system() != 'Linux':
+            return {'success': True, 'status': 'unknown', 'active': False}
 
-            else:
-                return {'success': False, 'error': 'Log retrieval not supported on this platform'}
+        active = unit_is_active(unit_name)
+        if active is None:
+            return {'success': False, 'error': 'could not query systemd'}
+        return {'success': True,
+                'status': 'active' if active else 'inactive',
+                'active': active}
 
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
+    @classmethod
+    def get_compose_project_status(cls, project_path: str, compose_file: str = None) -> Dict:
+        """Return running/stopped status for a Docker Compose project directory."""
+        from app.services.docker_service import DockerService
+        containers = DockerService.compose_ps(project_path, compose_file=compose_file)
+        running = sum(
+            1 for c in containers
+            if (c.get('Status', c.get('status', '')).startswith('Up'))
+        )
+        total = len(containers)
+        if total == 0:
+            actual = 'stopped'
+        elif running == total:
+            actual = 'running'
+        elif running > 0:
+            actual = 'partial'
+        else:
+            actual = 'stopped'
+        return {'success': True, 'status': actual, 'running': running, 'total': total, 'containers': containers}

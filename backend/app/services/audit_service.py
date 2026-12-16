@@ -1,7 +1,12 @@
 """Service for audit logging operations."""
-from flask import request
+from flask import g, has_request_context, request
 from app import db
 from app.models import AuditLog
+
+from app.utils.sensitive_data_filter import (
+    REDACTED,
+    is_sensitive_key as _shared_is_sensitive_key,
+)
 
 
 class AuditService:
@@ -10,18 +15,18 @@ class AuditService:
     @staticmethod
     def get_request_info():
         """Extract IP address and user agent from the current request."""
-        ip_address = request.remote_addr
-        # Handle proxy headers
-        if request.headers.get('X-Forwarded-For'):
-            ip_address = request.headers.get('X-Forwarded-For').split(',')[0].strip()
-        elif request.headers.get('X-Real-IP'):
-            ip_address = request.headers.get('X-Real-IP')
+        if not has_request_context():
+            return None, None
+
+        # Trusted client IP only — see app.utils.client_ip. Never hand-parse XFF.
+        from app.utils.client_ip import get_client_ip
+        ip_address = get_client_ip()
 
         user_agent = request.headers.get('User-Agent', '')[:500]
         return ip_address, user_agent
 
     @staticmethod
-    def log(action, user_id=None, target_type=None, target_id=None, details=None):
+    def log(action, user_id=None, target_type=None, target_id=None, details=None, commit=True):
         """
         Create an audit log entry with request context.
 
@@ -31,6 +36,8 @@ class AuditService:
             target_type: Type of the target (e.g., 'user', 'app', 'setting')
             target_id: ID of the target entity
             details: Dictionary with additional details
+            commit: Persist the entry immediately. Set to False when batching
+                audit rows into a larger explicit transaction.
 
         Returns:
             The created AuditLog entry
@@ -46,6 +53,37 @@ class AuditService:
             ip_address=ip_address,
             user_agent=user_agent
         )
+
+        if has_request_context():
+            g.audit_logged = True
+
+        # Emit webhook event for matching audit actions
+        try:
+            from app.services.event_service import EventService
+            EventService.emit_for_audit(action, target_type, target_id, details, user_id)
+        except Exception:
+            pass  # Don't let event emission failures break audit logging
+
+        # Emit unified telemetry event (fire-and-forget, same transaction)
+        try:
+            from app.services.telemetry_service import TelemetryService
+            TelemetryService.emit(
+                source='audit',
+                event_type='audit.action_logged',
+                message=f'Audit action: {action}',
+                severity='info',
+                resource_type=target_type,
+                resource_id=target_id,
+                actor_user_id=user_id,
+                payload={'action': action, 'details': details or {}},
+                commit=False,
+            )
+        except Exception:
+            pass  # Telemetry failures must not break audit logging
+
+        if commit:
+            db.session.commit()
+
         return log_entry
 
     @staticmethod
@@ -74,12 +112,20 @@ class AuditService:
     @staticmethod
     def log_settings_change(user_id, key, old_value, new_value):
         """Log a settings change."""
+        if AuditService.is_sensitive_key(key):
+            old_value = REDACTED if old_value is not None else None
+            new_value = REDACTED if new_value is not None else None
+
         return AuditService.log(
             action=AuditLog.ACTION_SETTINGS_UPDATE,
             user_id=user_id,
             target_type='setting',
             details={'key': key, 'old_value': old_value, 'new_value': new_value}
         )
+
+    @staticmethod
+    def is_sensitive_key(key):
+        return _shared_is_sensitive_key(str(key))
 
     @staticmethod
     def log_app_action(action, user_id, app_id, app_name=None, details=None):
@@ -97,7 +143,7 @@ class AuditService:
 
     @staticmethod
     def get_logs(page=1, per_page=50, action=None, user_id=None,
-                 target_type=None, start_date=None, end_date=None):
+                 target_type=None, target_id=None, start_date=None, end_date=None):
         """
         Query audit logs with filtering and pagination.
 
@@ -107,6 +153,7 @@ class AuditService:
             action: Filter by action type
             user_id: Filter by user who performed action
             target_type: Filter by target type
+            target_id: Filter by target id (paired with target_type)
             start_date: Filter logs after this date
             end_date: Filter logs before this date
 
@@ -121,6 +168,8 @@ class AuditService:
             query = query.filter(AuditLog.user_id == user_id)
         if target_type:
             query = query.filter(AuditLog.target_type == target_type)
+        if target_id:
+            query = query.filter(AuditLog.target_id == target_id)
         if start_date:
             query = query.filter(AuditLog.created_at >= start_date)
         if end_date:

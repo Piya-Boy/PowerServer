@@ -1,27 +1,13 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from app.models import User
+from app.middleware.rbac import admin_required
 from app.services.log_service import LogService
+from app.api._request import json_object
+from app.exceptions import ValidationError
 
 logs_bp = Blueprint('logs', __name__)
 
 
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
-
-
 @logs_bp.route('', methods=['GET'])
-@jwt_required()
 @admin_required
 def list_log_files():
     """List available log files."""
@@ -30,7 +16,6 @@ def list_log_files():
 
 
 @logs_bp.route('/read', methods=['GET'])
-@jwt_required()
 @admin_required
 def read_log():
     """Read lines from a log file."""
@@ -46,7 +31,6 @@ def read_log():
 
 
 @logs_bp.route('/search', methods=['GET'])
-@jwt_required()
 @admin_required
 def search_log():
     """Search log file for a pattern."""
@@ -62,7 +46,6 @@ def search_log():
 
 
 @logs_bp.route('/app/<app_name>', methods=['GET'])
-@jwt_required()
 @admin_required
 def get_app_logs(app_name):
     """Get logs for a specific application."""
@@ -74,25 +57,28 @@ def get_app_logs(app_name):
 
 
 @logs_bp.route('/journal', methods=['GET'])
-@jwt_required()
 @admin_required
 def get_journal_logs():
     """Get logs from systemd journal."""
     unit = request.args.get('unit')
     lines = request.args.get('lines', 100, type=int)
     since = request.args.get('since')
-    priority = request.args.get('priority')
+    priority = request.args.get('priority') or None
+    # journalctl levels 0 (emerg) .. 7 (debug); anything else is a client error,
+    # not something to hand to a privileged journalctl.
+    if priority is not None and priority not in {str(n) for n in range(8)}:
+        raise ValidationError('priority must be a journal level from 0 to 7',
+                              code='validation.priority')
 
     result = LogService.get_journalctl_logs(unit, lines, since, priority)
     return jsonify(result), 200 if result['success'] else 400
 
 
 @logs_bp.route('/clear', methods=['POST'])
-@jwt_required()
 @admin_required
 def clear_log():
     """Clear/truncate a log file."""
-    data = request.get_json()
+    data = json_object()
     filepath = data.get('path') if data else None
 
     if not filepath:
@@ -103,7 +89,6 @@ def clear_log():
 
 
 @logs_bp.route('/rotate', methods=['POST'])
-@jwt_required()
 @admin_required
 def rotate_logs():
     """Trigger log rotation."""

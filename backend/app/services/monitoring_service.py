@@ -1,5 +1,6 @@
 import os
 import json
+import logging
 import psutil
 import smtplib
 from email.mime.text import MIMEText
@@ -10,8 +11,14 @@ from pathlib import Path
 import threading
 import time
 
+from flask import current_app
+
+logger = logging.getLogger(__name__)
+
 from .notification_service import NotificationService
 from app import paths
+from app.utils.config_store import load_json_config, save_json_config
+from app.services.telemetry_service import TelemetryService
 
 
 class MonitoringService:
@@ -39,14 +46,7 @@ class MonitoringService:
     @classmethod
     def get_config(cls) -> Dict:
         """Get monitoring configuration."""
-        if os.path.exists(cls.ALERTS_CONFIG):
-            try:
-                with open(cls.ALERTS_CONFIG, 'r') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
-        return {
+        return load_json_config(cls.ALERTS_CONFIG, {
             'enabled': False,
             'thresholds': cls.DEFAULT_THRESHOLDS.copy(),
             'email': {
@@ -63,18 +63,12 @@ class MonitoringService:
                 'url': ''
             },
             'check_interval': 60  # seconds
-        }
+        })
 
     @classmethod
     def save_config(cls, config: Dict) -> Dict:
         """Save monitoring configuration."""
-        try:
-            os.makedirs(cls.CONFIG_DIR, exist_ok=True)
-            with open(cls.ALERTS_CONFIG, 'w') as f:
-                json.dump(config, f, indent=2)
-            return {'success': True, 'message': 'Configuration saved'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
+        return save_json_config(cls.ALERTS_CONFIG, config)
 
     @classmethod
     def get_thresholds(cls) -> Dict:
@@ -99,7 +93,8 @@ class MonitoringService:
         try:
             load_avg = os.getloadavg()
         except (OSError, AttributeError):
-            load_avg = (0, 0, 0)
+            # Not determinable on this platform — None, never a fake zero load.
+            load_avg = (None, None, None)
 
         return {
             'timestamp': datetime.now().isoformat(),
@@ -163,13 +158,15 @@ class MonitoringService:
                 'threshold': thresholds['disk_percent']
             })
 
-        # Load average check
-        if metrics['load_average']['1min'] > thresholds.get('load_average', 5.0):
+        # Load average check — skipped entirely when load could not be
+        # determined on this platform (None), not silently compared as 0.
+        load_1min = metrics['load_average']['1min']
+        if load_1min is not None and load_1min > thresholds.get('load_average', 5.0):
             alerts.append({
                 'type': 'load',
                 'severity': 'warning',
-                'message': f"Load average at {metrics['load_average']['1min']:.2f} (threshold: {thresholds['load_average']})",
-                'value': metrics['load_average']['1min'],
+                'message': f"Load average at {load_1min:.2f} (threshold: {thresholds['load_average']})",
+                'value': load_1min,
                 'threshold': thresholds['load_average']
             })
 
@@ -202,7 +199,8 @@ class MonitoringService:
             msg.attach(MIMEText(body, 'plain'))
 
             # Send email
-            with smtplib.SMTP(email_config['smtp_host'], email_config['smtp_port']) as server:
+            with smtplib.SMTP(email_config['smtp_host'], email_config['smtp_port'],
+                              timeout=30) as server:
                 server.starttls()
                 if email_config.get('smtp_user') and email_config.get('smtp_password'):
                     server.login(email_config['smtp_user'], email_config['smtp_password'])
@@ -216,7 +214,7 @@ class MonitoringService:
     @classmethod
     def send_webhook_alert(cls, alerts: List[Dict]) -> Dict:
         """Send webhook alert notification."""
-        import requests
+        from app.utils import safe_http
 
         config = cls.get_config()
         webhook_config = config.get('webhook', {})
@@ -231,7 +229,7 @@ class MonitoringService:
                 'alerts': alerts
             }
 
-            response = requests.post(
+            response = safe_http.post(
                 webhook_config['url'],
                 json=payload,
                 timeout=10
@@ -241,6 +239,8 @@ class MonitoringService:
                 return {'success': True, 'message': 'Webhook sent'}
             return {'success': False, 'error': f'Webhook returned {response.status_code}'}
 
+        except safe_http.UnsafeURLError as e:
+            return {'success': False, 'error': f'Webhook URL refused: {e}'}
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
@@ -279,6 +279,48 @@ class MonitoringService:
 
         # Send to all configured notification channels (Discord, Slack, Telegram, etc.)
         NotificationService.send_all(alerts_to_send)
+
+        # Emit unified telemetry events for each alert
+        for alert in alerts_to_send:
+            alert_key = f"{alert['type']}_{alert['severity']}"
+            TelemetryService.emit(
+                source='monitoring',
+                event_type='monitoring.threshold_breached',
+                message=f"{alert['type'].upper()} alert: {alert.get('message', '')}",
+                severity=alert.get('severity', 'warning'),
+                resource_type='server',
+                correlation_id=alert_key,
+                payload={
+                    'alert_type': alert.get('type'),
+                    'value': alert.get('value'),
+                    'threshold': alert.get('threshold'),
+                    'severity': alert.get('severity'),
+                },
+                commit=True,
+            )
+
+        # Emit panel events so Automations (tramo) workflows can trigger on a
+        # high-CPU/memory alert through the events bridge (ported
+        # from the retired Workflow Builder's 'high_cpu'/'high_memory').
+        try:
+            from app.services.event_service import EventService
+            for alert in alerts_to_send:
+                if alert['type'] == 'cpu':
+                    EventService.emit('monitor.high_cpu', {
+                        'event': 'monitor.high_cpu',
+                        'percent': alert.get('value'),
+                        'threshold': alert.get('threshold'),
+                        'severity': alert.get('severity'),
+                    })
+                elif alert['type'] == 'memory':
+                    EventService.emit('monitor.high_memory', {
+                        'event': 'monitor.high_memory',
+                        'percent': alert.get('value'),
+                        'threshold': alert.get('threshold'),
+                        'severity': alert.get('severity'),
+                    })
+        except Exception:
+            logger.exception("Error emitting monitor events for alerts")
 
     @classmethod
     def log_alert(cls, alerts: List[Dict]) -> None:
@@ -333,7 +375,7 @@ class MonitoringService:
             return {'success': False, 'error': str(e)}
 
     @classmethod
-    def start_monitoring(cls) -> Dict:
+    def start_monitoring(cls, app=None) -> Dict:
         """Start background monitoring."""
         if cls._monitoring_thread and cls._monitoring_thread.is_alive():
             return {'success': False, 'error': 'Monitoring already running'}
@@ -343,10 +385,18 @@ class MonitoringService:
         cls.save_config(config)
 
         cls._stop_monitoring = False
-        cls._monitoring_thread = threading.Thread(target=cls._monitor_loop, daemon=True)
+        cls._monitoring_thread = threading.Thread(
+            target=cls._monitor_loop, args=(app or current_app._get_current_object(),),
+            daemon=True)
         cls._monitoring_thread.start()
 
         return {'success': True, 'message': 'Monitoring started'}
+
+    @classmethod
+    def resume_if_enabled(cls, app) -> None:
+        """Restart the loop at boot when the operator left monitoring on."""
+        if cls.get_config().get('enabled'):
+            cls.start_monitoring(app)
 
     @classmethod
     def stop_monitoring(cls) -> Dict:
@@ -360,7 +410,7 @@ class MonitoringService:
         return {'success': True, 'message': 'Monitoring stopped'}
 
     @classmethod
-    def _monitor_loop(cls) -> None:
+    def _monitor_loop(cls, app) -> None:
         """Background monitoring loop."""
         while not cls._stop_monitoring:
             config = cls.get_config()
@@ -368,10 +418,11 @@ class MonitoringService:
                 break
 
             try:
-                alerts = cls.check_thresholds()
-                cls.process_alerts(alerts)
+                with app.app_context():
+                    alerts = cls.check_thresholds()
+                    cls.process_alerts(alerts)
             except Exception:
-                pass
+                logger.exception('Monitoring check failed')
 
             time.sleep(config.get('check_interval', 60))
 

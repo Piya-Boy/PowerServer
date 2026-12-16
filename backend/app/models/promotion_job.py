@@ -7,10 +7,10 @@ Tracks code/data promotions between WordPress environments
 
 from datetime import datetime
 from app import db
-import json
+from app.models.json_column_mixin import JsonColumnMixin
 
 
-class PromotionJob(db.Model):
+class PromotionJob(JsonColumnMixin, db.Model):
     """Track code/data promotions between environments."""
 
     __tablename__ = 'promotion_jobs'
@@ -18,9 +18,9 @@ class PromotionJob(db.Model):
     id = db.Column(db.Integer, primary_key=True)
 
     # Source and target sites
-    source_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False)
-    target_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False)
-    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    source_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False, index=True)
+    target_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
 
     # Promotion details
     promotion_type = db.Column(db.String(20), nullable=False)  # code, database, files, full
@@ -28,7 +28,7 @@ class PromotionJob(db.Model):
 
     # Status tracking
     status = db.Column(db.String(20), default='pending')  # pending, running, completed, failed, rolled_back
-    pre_promotion_snapshot_id = db.Column(db.Integer, db.ForeignKey('database_snapshots.id'), nullable=True)
+    pre_promotion_snapshot_id = db.Column(db.Integer, db.ForeignKey('database_snapshots.id'), nullable=True, index=True)
     error_message = db.Column(db.Text)
 
     # Timing
@@ -54,7 +54,7 @@ class PromotionJob(db.Model):
             'target_site_id': self.target_site_id,
             'user_id': self.user_id,
             'promotion_type': self.promotion_type,
-            'config': json.loads(self.config) if self.config else None,
+            'config': self._json_read('config', None),
             'status': self.status,
             'pre_promotion_snapshot_id': self.pre_promotion_snapshot_id,
             'error_message': self.error_message,

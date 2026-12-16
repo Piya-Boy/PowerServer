@@ -1,3 +1,5 @@
+# Bucket: PER-APP. Per-app build routes gate via the app-grant
+# family (can_access_app / can_edit_app). See docs/WORKSPACE_SCOPING.md.
 """
 Build and Deployment API Endpoints
 
@@ -10,25 +12,15 @@ Provides REST endpoints for:
 
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.middleware.rbac import admin_required
 from app.models import User, Application, Deployment
 from app.services.build_service import BuildService
 from app.services.deployment_service import DeploymentService
+from app.services.resource_grant_service import ResourceGrantService
+from app.exceptions import not_found, permission_denied
+from app.api._request import json_object
 
 builds_bp = Blueprint('builds', __name__)
-
-
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
 
 
 # ==================== BUILD CONFIGURATION ====================
@@ -39,13 +31,13 @@ def get_build_config(app_id):
     """Get build configuration for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     config = BuildService.get_app_build_config(app_id)
     if not config:
@@ -55,15 +47,14 @@ def get_build_config(app_id):
 
 
 @builds_bp.route('/apps/<int:app_id>/build-config', methods=['POST'])
-@jwt_required()
 @admin_required
 def configure_build(app_id):
     """Configure build settings for an app."""
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    data = request.get_json()
+    data = json_object()
     if not data:
         return jsonify({'error': 'No data provided'}), 400
 
@@ -85,7 +76,6 @@ def configure_build(app_id):
 
 
 @builds_bp.route('/apps/<int:app_id>/build-config', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def remove_build_config(app_id):
     """Remove build configuration for an app."""
@@ -105,13 +95,13 @@ def detect_build_method(app_id):
     """Auto-detect build method for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     detection = BuildService.detect_build_method(app.root_path)
     return jsonify(detection), 200
@@ -123,13 +113,13 @@ def get_nixpacks_plan(app_id):
     """Get Nixpacks build plan for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     result = BuildService.get_nixpacks_plan(app.root_path)
     return jsonify(result), 200 if result.get('success') else 400
@@ -143,15 +133,15 @@ def trigger_build(app_id):
     """Trigger a build for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_edit_app(user, app):
+        raise permission_denied()
 
-    data = request.get_json() or {}
+    data = json_object()
     no_cache = data.get('no_cache', False)
 
     result = BuildService.build(app_id, no_cache=no_cache)
@@ -164,13 +154,13 @@ def get_build_logs(app_id):
     """Get build log history for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     limit = request.args.get('limit', 20, type=int)
     logs = BuildService.get_build_logs(app_id, limit)
@@ -183,13 +173,13 @@ def get_build_log_detail(app_id, timestamp):
     """Get detailed build log including output."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     log = BuildService.get_build_log_detail(app_id, timestamp)
     if log:
@@ -198,7 +188,6 @@ def get_build_log_detail(app_id, timestamp):
 
 
 @builds_bp.route('/apps/<int:app_id>/clear-cache', methods=['POST'])
-@jwt_required()
 @admin_required
 def clear_build_cache(app_id):
     """Clear build cache for an app."""
@@ -211,28 +200,50 @@ def clear_build_cache(app_id):
 @builds_bp.route('/apps/<int:app_id>/deploy', methods=['POST'])
 @jwt_required()
 def deploy_app(app_id):
-    """Deploy an application (build + deploy)."""
+    """Deploy an application (build + deploy).
+
+    Every deploy is a job: by default this enqueues an `app_deploy`
+    DeploymentJob and returns 202 + {deploy_job_id} so the UI can open the live
+    Deploy Console. `?wait=true` preserves the old synchronous contract for
+    CLI/tests (runs inline, returns the deployment result body).
+    """
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_edit_app(user, app):
+        raise permission_denied()
 
-    data = request.get_json() or {}
+    data = json_object()
+    no_cache = data.get('no_cache', False)
+    version_tag = data.get('version_tag')
+    wait = request.args.get('wait', 'false').lower() == 'true'
 
-    result = DeploymentService.deploy(
-        app_id=app_id,
-        user_id=current_user_id,
-        no_cache=data.get('no_cache', False),
-        trigger='manual',
-        version_tag=data.get('version_tag')
+    if wait:
+        result = DeploymentService.deploy(
+            app_id=app_id,
+            user_id=current_user_id,
+            no_cache=no_cache,
+            trigger='manual',
+            version_tag=version_tag,
+        )
+        return jsonify(result), 200 if result.get('success') else 400
+
+    from app.services.deployment_job_service import DeploymentJobService
+    job_result = DeploymentJobService.enqueue_app_deploy(
+        app, user_id=current_user_id, trigger='manual',
+        no_cache=no_cache, version_tag=version_tag,
     )
-
-    return jsonify(result), 200 if result.get('success') else 400
+    if not job_result.get('success'):
+        return jsonify({'error': job_result.get('error') or 'Failed to queue deployment'}), 400
+    return jsonify({
+        'success': True,
+        'deploy_job_id': job_result['job_id'],
+        'job': job_result.get('job'),
+    }), 202
 
 
 @builds_bp.route('/apps/<int:app_id>/deployments', methods=['GET'])
@@ -241,13 +252,13 @@ def get_deployments(app_id):
     """Get deployment history for an app."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     limit = request.args.get('limit', 20, type=int)
     offset = request.args.get('offset', 0, type=int)
@@ -270,11 +281,13 @@ def get_deployment(deployment_id):
 
     deployment = Deployment.query.get(deployment_id)
     if not deployment:
-        return jsonify({'error': 'Deployment not found'}), 404
+        raise not_found('deployment')
 
-    app = Application.query.get(deployment.app_id)
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    app = Application.query_active().filter_by(id=deployment.app_id).first()
+    if not app:
+        raise not_found('service')
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     include_logs = request.args.get('include_logs', 'false').lower() == 'true'
     return jsonify(deployment.to_dict(include_logs=include_logs)), 200
@@ -289,11 +302,13 @@ def get_deployment_diff(deployment_id):
 
     deployment = Deployment.query.get(deployment_id)
     if not deployment:
-        return jsonify({'error': 'Deployment not found'}), 404
+        raise not_found('deployment')
 
-    app = Application.query.get(deployment.app_id)
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    app = Application.query_active().filter_by(id=deployment.app_id).first()
+    if not app:
+        raise not_found('service')
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     diff = DeploymentService.get_deployment_diff(deployment_id)
     if diff:
@@ -309,15 +324,15 @@ def rollback(app_id):
     """Rollback to a previous deployment."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_edit_app(user, app):
+        raise permission_denied()
 
-    data = request.get_json() or {}
+    data = json_object()
     target_version = data.get('version')  # Optional - if not provided, rolls back to previous
 
     result = DeploymentService.rollback(
@@ -335,13 +350,13 @@ def get_current_deployment(app_id):
     """Get the currently live deployment."""
     current_user_id = get_jwt_identity()
     user = User.query.get(current_user_id)
-    app = Application.query.get(app_id)
+    app = Application.query_active().filter_by(id=app_id).first()
 
     if not app:
-        return jsonify({'error': 'Application not found'}), 404
+        raise not_found('service')
 
-    if user.role != 'admin' and app.user_id != current_user_id:
-        return jsonify({'error': 'Access denied'}), 403
+    if not ResourceGrantService.can_access_app(user, app):
+        raise permission_denied()
 
     deployment = DeploymentService.get_current_deployment(app_id)
     if deployment:

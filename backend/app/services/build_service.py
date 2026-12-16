@@ -10,8 +10,11 @@ Supports:
 - Build timeout handling
 """
 
+import logging
 import os
 import subprocess
+
+from app.utils.system import app_process_env, run_checked
 import json
 import shutil
 import hashlib
@@ -22,6 +25,9 @@ from typing import Dict, List, Optional, Callable, Generator
 from pathlib import Path
 
 from app import paths
+from app.utils.config_store import load_json_config
+
+logger = logging.getLogger(__name__)
 
 
 class BuildService:
@@ -68,13 +74,7 @@ class BuildService:
     @classmethod
     def get_config(cls) -> Dict:
         """Get build configuration."""
-        if os.path.exists(cls.BUILD_CONFIG):
-            try:
-                with open(cls.BUILD_CONFIG, 'r') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {'apps': {}}
+        return load_json_config(cls.BUILD_CONFIG, {'apps': {}})
 
     @classmethod
     def save_config(cls, config: Dict) -> Dict:
@@ -103,7 +103,9 @@ class BuildService:
                        env_vars: Dict = None,
                        cache_enabled: bool = True,
                        timeout: int = None,
-                       keep_deployments: int = 5) -> Dict:
+                       keep_deployments: int = 5,
+                       buildpack_plan: Dict = None,
+                       buildpack_overrides: Dict = None) -> Dict:
         """Configure build settings for an app.
 
         Args:
@@ -133,6 +135,8 @@ class BuildService:
             'cache_enabled': cache_enabled,
             'timeout': timeout or cls.DEFAULT_TIMEOUT,
             'keep_deployments': keep_deployments,
+            'buildpack_plan': buildpack_plan,
+            'buildpack_overrides': buildpack_overrides,
             'created_at': datetime.now().isoformat(),
             'last_build': None,
             'build_count': 0
@@ -352,6 +356,77 @@ class BuildService:
             return {'success': False, 'error': str(e), 'build_log': build_log}
 
     @classmethod
+    def build_with_buildpack(cls, app_id: int, app_path: str,
+                             plan: Dict = None,
+                             overrides: Dict = None,
+                             image_tag: str = None,
+                             build_args: Dict = None,
+                             no_cache: bool = False,
+                             timeout: int = None,
+                             log_callback: Callable[[str], None] = None) -> Optional[Dict]:
+        """Build via the transparent build-pack layer.
+
+        Detects the stack (or uses a persisted plan), generates a Dockerfile into
+        the build workspace, then delegates to the standard ``build_with_dockerfile``
+        path. Returns ``None`` (so the caller can fall back to nixpacks) when no
+        Dockerfile can be generated — i.e. the stack is 'unknown', or the repo
+        already ships its own Dockerfile (let the dockerfile path handle that).
+        """
+        # Imported lazily to keep BuildService importable without the buildpack
+        # module (and to avoid any import cycle).
+        from app.services.buildpack_service import BuildpackService
+
+        # Reuse a persisted plan if available; otherwise detect from the source.
+        effective_plan = plan or BuildpackService.detect(app_path)
+        if overrides:
+            effective_plan = BuildpackService.apply_overrides(effective_plan, overrides)
+
+        builder = (effective_plan or {}).get('builder')
+        # Repo ships its own Dockerfile, or we can't confidently generate one —
+        # signal the caller to fall back rather than writing a junk Dockerfile.
+        if builder in ('dockerfile-present', 'unknown', None):
+            return None
+
+        dockerfile = BuildpackService.generate_dockerfile(effective_plan)
+        if not dockerfile or dockerfile.lstrip().startswith('# Unable'):
+            return None
+
+        # Write the generated Dockerfile under a ServerKit-specific name so we
+        # never clobber a user file, and build it from the source directory.
+        generated_name = 'Dockerfile.serverkit'
+        generated_path = os.path.join(app_path, generated_name)
+        try:
+            with open(generated_path, 'w', encoding='utf-8') as fh:
+                fh.write(dockerfile)
+        except OSError as exc:
+            return {'success': False, 'error': f'Could not write generated Dockerfile: {exc}'}
+
+        if log_callback:
+            log_callback(f'[buildpack] Generated {generated_name} for '
+                         f"{effective_plan.get('language') or 'app'} "
+                         f"({effective_plan.get('framework') or 'generic'})")
+
+        result = cls.build_with_dockerfile(
+            app_id=app_id,
+            app_path=app_path,
+            dockerfile_path=generated_name,
+            image_tag=image_tag,
+            build_args=build_args,
+            no_cache=no_cache,
+            timeout=timeout,
+            log_callback=log_callback,
+        )
+        # Annotate the build log so it's clear this was a build-pack build.
+        if isinstance(result, dict) and result.get('build_log'):
+            result['build_log']['build_method'] = 'buildpack'
+            result['build_log']['buildpack'] = {
+                'builder': builder,
+                'language': effective_plan.get('language'),
+                'framework': effective_plan.get('framework'),
+            }
+        return result
+
+    @classmethod
     def build_with_nixpacks(cls, app_id: int, app_path: str,
                            image_tag: str = None,
                            env_vars: Dict = None,
@@ -369,9 +444,7 @@ class BuildService:
             image_tag = f"serverkit-app-{app_id}:latest"
 
         # Check if nixpacks is installed
-        try:
-            subprocess.run(['nixpacks', '--version'], capture_output=True, check=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
+        if not run_checked(['nixpacks', '--version'], timeout=None)['success']:
             return {
                 'success': False,
                 'error': 'Nixpacks not installed. Install with: curl -sSL https://nixpacks.com/install.sh | bash'
@@ -476,13 +549,10 @@ class BuildService:
         }
 
         try:
-            env = os.environ.copy()
-            if env_vars:
-                env.update(env_vars)
+            env = app_process_env(env_vars)
 
             process = subprocess.Popen(
-                build_cmd,
-                shell=True,
+                ['bash', '-c', build_cmd],
                 cwd=app_path,
                 env=env,
                 stdout=subprocess.PIPE,
@@ -540,15 +610,29 @@ class BuildService:
 
     @classmethod
     def build(cls, app_id: int, no_cache: bool = False,
-              log_callback: Callable[[str], None] = None) -> Dict:
+              log_callback: Callable[[str], None] = None,
+              image_tag: str = None) -> Dict:
         """Build an application using configured method.
 
-        Auto-detects build method if set to 'auto'.
+        Auto-detects build method if set to 'auto'. ``image_tag`` names the
+        image; a deploy passes an immutable per-deployment tag so a rollback
+        redeploys the image that actually ran, not whatever ``:latest`` is now.
         """
         build_config = cls.get_app_build_config(app_id)
         if not build_config:
-            return {'success': False, 'error': 'Build not configured for this app'}
+            return {'success': False, 'error': 'Build is not set up for this service'}
 
+        return cls.build_from_config(app_id, build_config, no_cache=no_cache,
+                                     log_callback=log_callback, image_tag=image_tag)
+
+    @classmethod
+    def build_from_config(cls, app_id, build_config, no_cache=False,
+                          log_callback=None, image_tag=None):
+        """Build an explicit workspace without changing an app's saved config.
+
+        Isolated consumers must supply their own log namespace and image tag.
+        The production build() entry point delegates here too.
+        """
         app_path = build_config['app_path']
         build_method = build_config.get('build_method', 'auto')
         timeout = build_config.get('timeout', cls.DEFAULT_TIMEOUT)
@@ -564,15 +648,35 @@ class BuildService:
                 app_id=app_id,
                 app_path=app_path,
                 dockerfile_path=build_config.get('dockerfile_path', 'Dockerfile'),
+                image_tag=image_tag,
                 build_args=build_config.get('build_args'),
                 no_cache=no_cache or not build_config.get('cache_enabled', True),
                 timeout=timeout,
                 log_callback=log_callback
             )
         elif build_method == 'nixpacks':
+            # Transparent build-pack path: prefer generating a Dockerfile from the
+            # BuildpackService plan and building it via the standard Docker path —
+            # this is reproducible and inspectable. Fall back to the opaque
+            # nixpacks binary only if generation isn't possible (unknown stack or
+            # a Dockerfile is already present in the repo).
+            buildpack = cls.build_with_buildpack(
+                app_id=app_id,
+                app_path=app_path,
+                plan=build_config.get('buildpack_plan'),
+                overrides=build_config.get('buildpack_overrides'),
+                image_tag=image_tag,
+                build_args=build_config.get('build_args'),
+                no_cache=no_cache or not build_config.get('cache_enabled', True),
+                timeout=timeout,
+                log_callback=log_callback,
+            )
+            if buildpack is not None:
+                return buildpack
             return cls.build_with_nixpacks(
                 app_id=app_id,
                 app_path=app_path,
+                image_tag=image_tag,
                 env_vars=build_config.get('env_vars'),
                 build_cmd=build_config.get('custom_build_cmd'),
                 start_cmd=build_config.get('custom_start_cmd'),
@@ -609,7 +713,9 @@ class BuildService:
             with open(filepath, 'w') as f:
                 json.dump(build_log, f, indent=2)
         except Exception:
-            pass
+            # The build itself is done; losing its log should not fail it,
+            # but it should not vanish without a trace either.
+            logger.exception('Could not save the build log for app %s', app_id)
 
     @classmethod
     def _update_build_stats(cls, app_id: int) -> None:
@@ -688,14 +794,11 @@ class BuildService:
     def get_nixpacks_plan(cls, app_path: str) -> Dict:
         """Get Nixpacks build plan for an application."""
         try:
-            result = subprocess.run(
-                ['nixpacks', 'plan', app_path, '--format', 'json'],
-                capture_output=True,
-                text=True
-            )
-            if result.returncode == 0:
-                return {'success': True, 'plan': json.loads(result.stdout)}
-            return {'success': False, 'error': result.stderr}
+            result = run_checked(['nixpacks', 'plan', app_path, '--format', 'json'],
+                                 timeout=None)
+            if result['success']:
+                return {'success': True, 'plan': json.loads(result['output'])}
+            return {'success': False, 'error': result['error']}
         except FileNotFoundError:
             return {'success': False, 'error': 'Nixpacks not installed'}
         except Exception as e:

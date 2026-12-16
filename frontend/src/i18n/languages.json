@@ -1,0 +1,123 @@
+{
+    "languages": [
+        {
+            "code": "id",
+            "name": "Indonesian",
+            "nativeName": "Bahasa Indonesia",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "de",
+            "name": "German",
+            "nativeName": "Deutsch",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "en",
+            "name": "English",
+            "nativeName": "English",
+            "dir": "ltr",
+            "status": "stable"
+        },
+        {
+            "code": "es",
+            "name": "Spanish",
+            "nativeName": "Español",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "fr",
+            "name": "French",
+            "nativeName": "Français",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "pt",
+            "name": "Portuguese (Brazil)",
+            "nativeName": "Português (Brasil)",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "vi",
+            "name": "Vietnamese",
+            "nativeName": "Tiếng Việt",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "tr",
+            "name": "Turkish",
+            "nativeName": "Türkçe",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "ru",
+            "name": "Russian",
+            "nativeName": "Русский",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "ko",
+            "name": "Korean",
+            "nativeName": "한국어",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "zh-Hans",
+            "name": "Chinese (Simplified)",
+            "nativeName": "简体中文",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "zh-Hant",
+            "name": "Chinese (Traditional)",
+            "nativeName": "繁體中文",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "th",
+            "name": "Thai",
+            "nativeName": "ไทย",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "ar",
+            "name": "Arabic",
+            "nativeName": "العربية",
+            "dir": "rtl",
+            "status": "provisional"
+        },
+        {
+            "code": "it",
+            "name": "Italian",
+            "nativeName": "Italiano",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "pl",
+            "name": "Polish",
+            "nativeName": "Polski",
+            "dir": "ltr",
+            "status": "provisional"
+        },
+        {
+            "code": "bn",
+            "name": "Bengali",
+            "nativeName": "বাংলা",
+            "dir": "ltr",
+            "status": "provisional"
+        }
+    ]
+}

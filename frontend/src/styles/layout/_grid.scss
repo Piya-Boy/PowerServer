@@ -1,0 +1,24 @@
+// ============================================
+// GRID LAYOUTS
+// ============================================
+
+// Legacy `.stats-strip` 4-column grid removed — unused; pages use
+// the KpiBand primitive (`.sk-kpiband`) for summary metric grids.
+
+// Dashboard grid (auto-fit cards)
+.dashboard-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+    gap: $space-6;
+}
+
+// Overview grid (2-column)
+.overview-grid {
+display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: $space-5;
+
+    @media (max-width: $breakpoint-lg) {
+        grid-template-columns: 1fr;
+    }
+}

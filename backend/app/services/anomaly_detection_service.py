@@ -7,7 +7,7 @@ Monitors for suspicious patterns and creates security alerts.
 import threading
 import time
 from datetime import datetime, timedelta
-from typing import Dict, List, Set
+from typing import Dict, List, Optional, Set
 from collections import defaultdict
 
 from app import db
@@ -60,8 +60,14 @@ class AnomalyDetectionService:
 
         self._lock = threading.Lock()
 
-        # Start cleanup thread
         self._stop_cleanup = threading.Event()
+        self._cleanup_thread = None
+
+    def start_cleanup(self):
+        """Start retention once, from the application runtime phase."""
+        if self._cleanup_thread and self._cleanup_thread.is_alive():
+            return
+        self._stop_cleanup.clear()
         self._cleanup_thread = threading.Thread(
             target=self._cleanup_loop,
             daemon=True
@@ -184,7 +190,14 @@ class AnomalyDetectionService:
         """
         with self._lock:
             known = self._known_ips[server_id]
-            is_new = ip_address not in known
+            if ip_address in known:
+                return False
+            # Resolved/acknowledged alerts still prove this address is known.
+            # Read before populating the cache so a DB failure remains retryable.
+            existing = SecurityAlert.query.filter_by(
+                server_id=server_id, source_ip=ip_address, alert_type='new_ip'
+            ).first()
+            is_new = existing is None
             known.add(ip_address)
 
         if is_new and self.THRESHOLDS['new_ip_alert']:
@@ -285,13 +298,33 @@ class AnomalyDetectionService:
         except Exception as e:
             print(f"[AnomalyDetection] Error creating alert: {e}")
 
+    @staticmethod
+    def _visible_to(query, user):
+        """Narrow a SecurityAlert query to what *user* may see: alerts on
+        servers they can access, by the workspace rule GET /servers applies.
+        An alert tied to no server is panel-wide and for admins only. No user
+        means a system caller, which sees everything."""
+        if user is None or user.is_admin:
+            return query
+        from app.models.server import Server
+        from app.services.workspace_service import WorkspaceService
+        visible_ids = WorkspaceService.filter_accessible_servers(
+            db.session.query(Server.id), user)
+        return query.filter(SecurityAlert.server_id.in_(visible_ids))
+
+    @staticmethod
+    def get_alert(alert_id: str) -> Optional[SecurityAlert]:
+        """One security alert by id, or None."""
+        return SecurityAlert.query.get(alert_id)
+
     def get_alerts(
         self,
         server_id: str = None,
         status: str = None,
         severity: str = None,
         alert_type: str = None,
-        limit: int = 100
+        limit: int = 100,
+        visible_to=None
     ) -> List[SecurityAlert]:
         """
         Get security alerts with optional filters.
@@ -302,11 +335,13 @@ class AnomalyDetectionService:
             severity: Filter by severity (info, warning, critical)
             alert_type: Filter by alert type
             limit: Maximum number of alerts to return
+            visible_to: The calling user; only alerts that user may see are
+                returned (see _visible_to)
 
         Returns:
             List of SecurityAlert objects
         """
-        query = SecurityAlert.query
+        query = self._visible_to(SecurityAlert.query, visible_to)
 
         if server_id:
             query = query.filter(SecurityAlert.server_id == server_id)
@@ -319,23 +354,25 @@ class AnomalyDetectionService:
 
         return query.order_by(SecurityAlert.created_at.desc()).limit(limit).all()
 
-    def get_alert_counts(self, server_id: str = None) -> dict:
+    def get_alert_counts(self, server_id: str = None, visible_to=None) -> dict:
         """
         Get counts of alerts by status and severity.
 
         Args:
             server_id: Filter by server ID (optional)
+            visible_to: The calling user; only alerts that user may see are
+                counted (see _visible_to)
 
         Returns:
             dict with counts
         """
         from sqlalchemy import func
 
-        query = db.session.query(
+        query = self._visible_to(db.session.query(
             SecurityAlert.status,
             SecurityAlert.severity,
             func.count(SecurityAlert.id)
-        ).group_by(SecurityAlert.status, SecurityAlert.severity)
+        ), visible_to).group_by(SecurityAlert.status, SecurityAlert.severity)
 
         if server_id:
             query = query.filter(SecurityAlert.server_id == server_id)
@@ -389,30 +426,6 @@ class AnomalyDetectionService:
                 ]
                 if not self._command_counts[server_id]:
                     del self._command_counts[server_id]
-
-    def load_known_ips(self):
-        """
-        Load known IPs from database.
-
-        Should be called on startup to populate the known IPs cache.
-        """
-        try:
-            from app.models.server import AgentSession
-
-            sessions = AgentSession.query.filter(
-                AgentSession.ip_address.isnot(None)
-            ).all()
-
-            with self._lock:
-                for session in sessions:
-                    if session.server_id and session.ip_address:
-                        self._known_ips[session.server_id].add(session.ip_address)
-
-            print(f"[AnomalyDetection] Loaded known IPs for {len(self._known_ips)} servers")
-
-        except Exception as e:
-            print(f"[AnomalyDetection] Error loading known IPs: {e}")
-
 
 # Global instance
 anomaly_detection_service = AnomalyDetectionService()

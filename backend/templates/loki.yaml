@@ -1,6 +1,7 @@
 id: loki
 name: Grafana Loki
 version: "2.9"
+revision: 2
 description: Horizontally scalable, highly available log aggregation system inspired by Prometheus
 icon: https://serverkit.ai/imgs/template-icons/loki.svg
 website: https://grafana.com/oss/loki/
@@ -10,12 +11,25 @@ categories:
   - logging
   - observability
 
+endpoint:
+  service: loki
+  protocol: http
+  port_var: HTTP_PORT
+  path: /ready
+  timeout: 120
+
 variables:
   - name: HTTP_PORT
     description: HTTP port
     type: port
     default: "3100"
     hidden: true
+
+# What an app (Grafana) gets through `fromService`, over the shared network.
+connection:
+  port: 3100
+  properties:
+    url: "http://{host}:{port}"
 
 ports:
   - port: 3100
@@ -26,6 +40,10 @@ volumes:
   - name: data
     path: /loki
     description: Loki data storage
+
+requirements:
+  memory: 1GB
+  storage: 20GB
 
 compose:
   services:

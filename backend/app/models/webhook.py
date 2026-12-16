@@ -1,8 +1,9 @@
 from datetime import datetime
 from app import db
+from app.models.mixins import TimestampMixin
 
 
-class GitWebhook(db.Model):
+class GitWebhook(TimestampMixin, db.Model):
     """Webhook configuration for syncing external repos with local Gitea."""
     __tablename__ = 'git_webhooks'
 
@@ -26,11 +27,10 @@ class GitWebhook(db.Model):
     auto_sync = db.Column(db.Boolean, default=True)
 
     # Deployment configuration
-    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=True)
+    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=True, index=True)
     deploy_on_push = db.Column(db.Boolean, default=False)
     pre_deploy_script = db.Column(db.Text, nullable=True)
     post_deploy_script = db.Column(db.Text, nullable=True)
-    zero_downtime = db.Column(db.Boolean, default=False)
 
     # Status tracking
     is_active = db.Column(db.Boolean, default=True)
@@ -40,8 +40,6 @@ class GitWebhook(db.Model):
     sync_count = db.Column(db.Integer, default=0)
 
     # Metadata
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
     app = db.relationship('Application', backref=db.backref('webhooks', lazy='dynamic'))
@@ -62,7 +60,6 @@ class GitWebhook(db.Model):
             'deploy_on_push': self.deploy_on_push,
             'pre_deploy_script': self.pre_deploy_script,
             'post_deploy_script': self.post_deploy_script,
-            'zero_downtime': self.zero_downtime,
             'is_active': self.is_active,
             'last_sync_at': self.last_sync_at.isoformat() if self.last_sync_at else None,
             'last_sync_status': self.last_sync_status,
@@ -82,7 +79,7 @@ class WebhookLog(db.Model):
     __tablename__ = 'webhook_logs'
 
     id = db.Column(db.Integer, primary_key=True)
-    webhook_id = db.Column(db.Integer, db.ForeignKey('git_webhooks.id'), nullable=True)
+    webhook_id = db.Column(db.Integer, db.ForeignKey('git_webhooks.id'), nullable=True, index=True)
 
     # Event info
     source = db.Column(db.String(50), nullable=False)  # 'github', 'gitlab', 'bitbucket'
@@ -138,8 +135,8 @@ class GitDeployment(db.Model):
     id = db.Column(db.Integer, primary_key=True)
 
     # Links
-    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=False)
-    webhook_id = db.Column(db.Integer, db.ForeignKey('git_webhooks.id'), nullable=True)
+    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=False, index=True)
+    webhook_id = db.Column(db.Integer, db.ForeignKey('git_webhooks.id'), nullable=True, index=True)
 
     # Deployment info
     version = db.Column(db.Integer, nullable=False)  # Auto-increment per app
@@ -189,14 +186,14 @@ class GitDeployment(db.Model):
             'branch': self.branch,
             'triggered_by': self.triggered_by,
             'status': self.status,
-            'started_at': self.started_at.isoformat() if self.started_at else None,
-            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'started_at': self.started_at.isoformat() + 'Z' if self.started_at else None,
+            'completed_at': self.completed_at.isoformat() + 'Z' if self.completed_at else None,
             'duration_seconds': self.duration_seconds,
             'error_message': self.error_message,
             'is_rollback': self.is_rollback,
             'rollback_from_version': self.rollback_from_version,
-            'rolled_back_at': self.rolled_back_at.isoformat() if self.rolled_back_at else None,
-            'created_at': self.created_at.isoformat()
+            'rolled_back_at': self.rolled_back_at.isoformat() + 'Z' if self.rolled_back_at else None,
+            'created_at': self.created_at.isoformat() + 'Z'
         }
 
     def to_dict_full(self):

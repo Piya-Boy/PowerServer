@@ -42,8 +42,14 @@ class NonceService:
         # TTL for nonces (5 minutes)
         self._ttl = 300
 
-        # Start cleanup thread
         self._stop_cleanup = threading.Event()
+        self._cleanup_thread = None
+
+    def start_cleanup(self):
+        """Start retention once, from the application runtime phase."""
+        if self._cleanup_thread and self._cleanup_thread.is_alive():
+            return
+        self._stop_cleanup.clear()
         self._cleanup_thread = threading.Thread(
             target=self._cleanup_loop,
             daemon=True
@@ -79,28 +85,6 @@ class NonceService:
             # Record the nonce
             self._nonces[key] = expiry
             return True
-
-    def is_replay(self, server_id: str, nonce: str) -> bool:
-        """
-        Check if a nonce would be considered a replay (without recording).
-
-        Args:
-            server_id: The server ID associated with the nonce
-            nonce: The nonce value to check
-
-        Returns:
-            bool: True if this would be a replay, False otherwise
-        """
-        if not nonce:
-            return True
-
-        key = (server_id, nonce)
-        now = time.time()
-
-        with self._lock:
-            if key in self._nonces:
-                return self._nonces[key] > now
-            return False
 
     def _cleanup_loop(self):
         """Background thread to clean up expired nonces."""

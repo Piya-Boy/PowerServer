@@ -7,7 +7,8 @@ Supports WordPress-specific features like URL search-replace and data anonymizat
 
 import os
 import subprocess
-import gzip
+
+from app.utils.system import run_checked, run_from_gzip, run_to_gzip, secret_env
 import shutil
 import json
 import re
@@ -23,6 +24,7 @@ class DatabaseSyncService:
 
     SNAPSHOT_DIR = paths.SNAPSHOT_DIR
     TEMP_DIR = '/tmp/serverkit_db_sync'
+    DEFAULT_SNAPSHOT_RETENTION_DAYS = 30
 
     @classmethod
     def _ensure_dirs(cls):
@@ -36,26 +38,11 @@ class DatabaseSyncService:
         """Execute a MySQL command."""
         try:
             cmd = ['mysql', '-h', host, '-u', user]
-            if password:
-                cmd.append(f'-p{password}')
             if database:
                 cmd.extend(['-D', database])
             cmd.extend(['-e', command])
 
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=300
-            )
-
-            return {
-                'success': result.returncode == 0,
-                'output': result.stdout,
-                'error': result.stderr if result.returncode != 0 else None
-            }
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Command timed out'}
+            return run_checked(cmd, timeout=300, env=secret_env(MYSQL_PWD=password))
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
@@ -96,8 +83,6 @@ class DatabaseSyncService:
         try:
             # Build mysqldump command
             cmd = ['mysqldump', '-h', host, '-u', user]
-            if password:
-                cmd.append(f'-p{password}')
 
             # Add options for consistent snapshot
             cmd.extend([
@@ -116,28 +101,16 @@ class DatabaseSyncService:
 
             # Execute dump
             if compress:
-                # Pipe through gzip
-                dump_process = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE
-                )
-                with gzip.open(file_path, 'wb') as f:
-                    while True:
-                        chunk = dump_process.stdout.read(8192)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-
-                dump_process.wait()
-                if dump_process.returncode != 0:
-                    error = dump_process.stderr.read().decode()
-                    return {'success': False, 'error': f'mysqldump failed: {error}'}
+                result = run_to_gzip(cmd, file_path, env=secret_env(MYSQL_PWD=password))
+                if not result['success']:
+                    return {'success': False, 'error': f"mysqldump failed: {result['error']}"}
             else:
                 with open(file_path, 'w') as f:
-                    result = subprocess.run(cmd, stdout=f, stderr=subprocess.PIPE, text=True)
-                    if result.returncode != 0:
-                        return {'success': False, 'error': f'mysqldump failed: {result.stderr}'}
+                    result = run_checked(cmd, stdout=f, stderr=subprocess.PIPE,
+                                         timeout=None, env=secret_env(MYSQL_PWD=password))
+                    if not result['success']:
+                        return {'success': False,
+                                'error': f"mysqldump failed: {result['error']}"}
 
             # Get file size
             size_bytes = os.path.getsize(file_path)
@@ -214,30 +187,20 @@ class DatabaseSyncService:
 
             # Build mysql import command
             cmd = ['mysql', '-h', host, '-u', user]
-            if password:
-                cmd.append(f'-p{password}')
             cmd.append(target_db)
 
             # Handle compressed files
             if file_path.endswith('.gz'):
-                with gzip.open(file_path, 'rb') as f:
-                    result = subprocess.run(
-                        cmd,
-                        stdin=f,
-                        capture_output=True,
-                        timeout=1800  # 30 min timeout for large DBs
-                    )
+                # 30 min bound for large DBs
+                result = run_from_gzip(cmd, file_path, timeout=1800,
+                                       env=secret_env(MYSQL_PWD=password))
             else:
                 with open(file_path, 'r') as f:
-                    result = subprocess.run(
-                        cmd,
-                        stdin=f,
-                        capture_output=True,
-                        timeout=1800
-                    )
+                    result = run_checked(cmd, stdin=f, timeout=1800,
+                                         env=secret_env(MYSQL_PWD=password))
 
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr.decode() if result.stderr else 'Import failed'}
+            if not result['success']:
+                return {'success': False, 'error': result['error']}
 
             return {'success': True, 'message': f'Snapshot restored to {target_db}'}
 
@@ -526,95 +489,6 @@ class DatabaseSyncService:
         return options
 
     @classmethod
-    def run_search_replace(cls, db_name: str, search: str, replace: str,
-                           table_prefix: str = 'wp_', host: str = 'localhost',
-                           user: str = 'root', password: str = None,
-                           dry_run: bool = False) -> Dict:
-        """
-        Run WordPress-aware search-replace on a database.
-
-        This is a pure SQL approach without requiring WP-CLI.
-        For better serialized data handling, use WP-CLI if available.
-
-        Args:
-            db_name: Database name
-            search: String to search for
-            replace: String to replace with
-            table_prefix: WordPress table prefix
-            host: MySQL host
-            user: MySQL user
-            password: MySQL password
-            dry_run: Only count replacements, don't apply
-
-        Returns:
-            Dict with success status and replacement count
-        """
-        try:
-            # Get list of tables
-            tables_result = cls._run_mysql(
-                f"SHOW TABLES LIKE '{table_prefix}%'",
-                database=db_name, host=host, user=user, password=password
-            )
-
-            if not tables_result['success']:
-                return tables_result
-
-            tables = [line.strip() for line in tables_result['output'].strip().split('\n')[1:] if line.strip()]
-            total_replacements = 0
-
-            for table in tables:
-                # Get columns
-                cols_result = cls._run_mysql(
-                    f"SHOW COLUMNS FROM `{table}`",
-                    database=db_name, host=host, user=user, password=password
-                )
-
-                if not cols_result['success']:
-                    continue
-
-                # Find text/varchar columns
-                text_columns = []
-                for line in cols_result['output'].strip().split('\n')[1:]:
-                    parts = line.split('\t')
-                    if len(parts) >= 2:
-                        col_name = parts[0]
-                        col_type = parts[1].lower()
-                        if any(t in col_type for t in ['varchar', 'text', 'longtext', 'mediumtext']):
-                            text_columns.append(col_name)
-
-                # Count or replace in each column
-                for col in text_columns:
-                    if dry_run:
-                        count_query = f"SELECT COUNT(*) FROM `{table}` WHERE `{col}` LIKE '%{search}%'"
-                        count_result = cls._run_mysql(
-                            count_query,
-                            database=db_name, host=host, user=user, password=password
-                        )
-                        if count_result['success']:
-                            try:
-                                count = int(count_result['output'].strip().split('\n')[1])
-                                total_replacements += count
-                            except (IndexError, ValueError):
-                                pass
-                    else:
-                        # Note: This is basic replacement, doesn't handle serialized data perfectly
-                        update_query = f"UPDATE `{table}` SET `{col}` = REPLACE(`{col}`, '{search}', '{replace}') WHERE `{col}` LIKE '%{search}%'"
-                        cls._run_mysql(
-                            update_query,
-                            database=db_name, host=host, user=user, password=password
-                        )
-
-            return {
-                'success': True,
-                'dry_run': dry_run,
-                'replacements': total_replacements if dry_run else 'Applied to all matching rows',
-                'tables_processed': len(tables)
-            }
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
     def delete_snapshot(cls, file_path: str) -> Dict:
         """Delete a snapshot file."""
         try:
@@ -693,8 +567,6 @@ class DatabaseSyncService:
         try:
             # Build mysqldump command to run inside container
             dump_cmd = ['mysqldump', '-u', db_user]
-            if db_password:
-                dump_cmd.append(f'-p{db_password}')
             dump_cmd.extend([
                 '--single-transaction',
                 '--routines',
@@ -709,35 +581,24 @@ class DatabaseSyncService:
             dump_cmd.append(db_name)
 
             # Run via docker compose exec
-            full_cmd = ['docker', 'compose', '-f', compose_path, 'exec', '-T', 'db'] + dump_cmd
+            full_cmd = (['docker', 'compose', '-f', compose_path, 'exec', '-T']
+                        + (['-e', 'MYSQL_PWD'] if db_password else []) + ['db'] + dump_cmd)
+            env = secret_env(MYSQL_PWD=db_password)
 
             if compress:
-                process = subprocess.Popen(
-                    full_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE
-                )
-                with gzip.open(output_path, 'wb') as f:
-                    while True:
-                        chunk = process.stdout.read(8192)
-                        if not chunk:
-                            break
-                        f.write(chunk)
-                process.wait()
-                if process.returncode != 0:
-                    error = process.stderr.read().decode()
-                    if os.path.exists(output_path):
-                        os.remove(output_path)
-                    return {'success': False, 'error': f'Container mysqldump failed: {error}'}
+                result = run_to_gzip(full_cmd, output_path, timeout=600, env=env)
+                if not result['success']:
+                    return {'success': False,
+                            'error': f"Container mysqldump failed: {result['error']}"}
             else:
                 with open(output_path, 'w') as f:
-                    result = subprocess.run(
-                        full_cmd, stdout=f, stderr=subprocess.PIPE, text=True, timeout=600
-                    )
-                    if result.returncode != 0:
+                    result = run_checked(full_cmd, stdout=f, stderr=subprocess.PIPE,
+                                         timeout=600, env=env)
+                    if not result['success']:
                         if os.path.exists(output_path):
                             os.remove(output_path)
-                        return {'success': False, 'error': f'Container mysqldump failed: {result.stderr}'}
+                        return {'success': False,
+                                'error': f"Container mysqldump failed: {result['error']}"}
 
             size_bytes = os.path.getsize(output_path)
             return {
@@ -782,32 +643,20 @@ class DatabaseSyncService:
 
         try:
             # Build mysql import command
-            import_cmd = ['docker', 'compose', '-f', compose_path, 'exec', '-T', 'db',
-                          'mysql', '-u', db_user]
-            if db_password:
-                import_cmd.append(f'-p{db_password}')
-            import_cmd.append(db_name)
+            import_cmd = (['docker', 'compose', '-f', compose_path, 'exec', '-T']
+                          + (['-e', 'MYSQL_PWD'] if db_password else [])
+                          + ['db', 'mysql', '-u', db_user, db_name])
+            env = secret_env(MYSQL_PWD=db_password)
 
             if snapshot_path.endswith('.gz'):
-                with gzip.open(snapshot_path, 'rb') as f:
-                    result = subprocess.run(
-                        import_cmd,
-                        stdin=f,
-                        capture_output=True,
-                        timeout=1800
-                    )
+                result = run_from_gzip(import_cmd, snapshot_path, timeout=1800, env=env)
             else:
                 with open(snapshot_path, 'r') as f:
-                    result = subprocess.run(
-                        import_cmd,
-                        stdin=f,
-                        capture_output=True,
-                        timeout=1800
-                    )
+                    result = run_checked(import_cmd, stdin=f, timeout=1800, env=env)
 
-            if result.returncode != 0:
-                error = result.stderr.decode() if isinstance(result.stderr, bytes) else result.stderr
-                return {'success': False, 'error': f'Container import failed: {error}'}
+            if not result['success']:
+                return {'success': False,
+                        'error': f"Container import failed: {result['error']}"}
 
             return {'success': True, 'message': f'Imported {snapshot_path} into container DB {db_name}'}
 
@@ -908,6 +757,74 @@ class DatabaseSyncService:
 
         except Exception as e:
             return {'success': False, 'error': str(e)}
+
+    @classmethod
+    def upload_snapshot_offsite(cls, file_path: str) -> Dict:
+        """Best-effort upload of a snapshot file to the configured remote storage.
+
+        No-op (returns skipped) unless a remote provider is configured AND
+        auto_upload is enabled, mirroring BackupService._auto_upload. Never raises.
+        """
+        try:
+            from app.services.storage_provider_service import StorageProviderService
+            cfg = StorageProviderService.get_config()
+            if cfg.get('provider', 'local') == 'local' or not cfg.get('auto_upload', False):
+                return {'success': False, 'skipped': True}
+            if not file_path or not os.path.exists(file_path):
+                return {'success': False, 'skipped': True}
+            return StorageProviderService.upload_file(file_path)
+        except Exception as e:
+            return {'success': False, 'error': str(e)}
+
+    @classmethod
+    def prune_expired_snapshots(cls, retention_days: int = None, keep_tagged: bool = True) -> Dict:
+        """Set expires_at on snapshots missing it, then delete expired snapshots.
+
+        Operates on DatabaseSnapshot rows (DB-aware), unlike cleanup_old_snapshots
+        which is filesystem-only. Deletes both the file and the DB row. Tagged
+        snapshots (pre-promotion/pre-restore/versioned) are never auto-expired
+        when keep_tagged is True, preserving rollback safety.
+        """
+        from app import db
+        from app.models.wordpress_site import DatabaseSnapshot
+        if retention_days is None:
+            retention_days = cls.DEFAULT_SNAPSHOT_RETENTION_DAYS
+        now = datetime.utcnow()
+        backfilled = 0
+        deleted = 0
+        try:
+            # (a) Backfill expires_at on completed snapshots that don't have one.
+            pending = DatabaseSnapshot.query.filter(
+                DatabaseSnapshot.expires_at.is_(None),
+                DatabaseSnapshot.status == 'completed',
+            ).all()
+            for snap in pending:
+                if keep_tagged and snap.tag:
+                    continue
+                base = snap.created_at or now
+                snap.expires_at = base + timedelta(days=retention_days)
+                backfilled += 1
+            if backfilled:
+                db.session.commit()
+
+            # (b) Delete snapshots whose expires_at has passed.
+            expired = DatabaseSnapshot.query.filter(
+                DatabaseSnapshot.expires_at.isnot(None),
+                DatabaseSnapshot.expires_at < now,
+            ).all()
+            for snap in expired:
+                if keep_tagged and snap.tag:
+                    continue
+                if snap.file_path:
+                    cls.delete_snapshot(snap.file_path)
+                db.session.delete(snap)
+                deleted += 1
+            if deleted:
+                db.session.commit()
+            return {'success': True, 'backfilled': backfilled, 'deleted': deleted}
+        except Exception as e:
+            db.session.rollback()
+            return {'success': False, 'error': str(e), 'backfilled': backfilled, 'deleted': deleted}
 
     @classmethod
     def cleanup_old_snapshots(cls, days: int = 30, keep_tagged: bool = True) -> Dict:

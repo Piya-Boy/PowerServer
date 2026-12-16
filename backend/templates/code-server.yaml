@@ -1,6 +1,7 @@
 id: code-server
 name: Code Server
-version: "4.20"
+version: "4.145"
+revision: 2
 description: VS Code in the browser with full IDE features and extensions support
 icon: https://serverkit.ai/imgs/template-icons/code-server.ico
 website: https://coder.com/code-server
@@ -35,10 +36,14 @@ volumes:
     path: /config
     description: Code Server configuration
 
+requirements:
+  memory: 1GB
+  storage: 5GB
+
 compose:
   services:
     code-server:
-      image: linuxserver/code-server:${VERSION:-4.20.0}
+      image: linuxserver/code-server:${VERSION:-4.145.2}
       container_name: ${APP_NAME}
       restart: unless-stopped
       environment:

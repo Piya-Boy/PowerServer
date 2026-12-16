@@ -1,0 +1,1349 @@
+// ============================================
+// TERMINAL & LOGS — flush "infra console" look (REDESIGN_MAP §4 #12).
+// Tab bodies: Log Files + System Journal (lv-*). Processes and Services keep
+// only a page wrapper here — both render converged tables that carry their own
+// chrome. The lv-* viewer classes are also rendered by components/log-viewer/*,
+// and .lv-icon-btn is reused by Docker.jsx — keep their shapes stable.
+// ============================================
+
+.terminal-page {
+    .tabs {
+        .tab {
+            display: flex;
+            align-items: center;
+            gap: $space-2;
+
+            svg {
+                stroke: currentColor;
+                fill: none;
+                stroke-width: 2;
+            }
+        }
+    }
+}
+
+// ============================================
+// LOG VIEWER (LOG FILES + JOURNAL TABS)
+// ============================================
+
+// Severity palette for log lines — categorical tints aligned to the redesign
+// palette (literal hex: these feed SCSS fade(), which can't take var()).
+$lv-fatal: #fb6f6f;
+$lv-error: #fc8d8d;
+$lv-warn:  #f5b945;
+$lv-info:  #49c7f0;
+$lv-debug: #9aa1af;
+
+// Log-kind dot palette (file rail + viewer header) — categorical tints.
+$lk-error:    #fb6f6f;
+$lk-access:   #3ddc97;
+$lk-nginx:    #6d7cff;
+$lk-apache:   #f59e0b;
+$lk-database: #b07bf5;
+$lk-php:      #777bb4;
+$lk-system:   #9aa1af;
+$lk-security: #ec4899;
+$lk-mail:     #14b8a6;
+$lk-default:  #646b7a;
+
+// Spinning animation reused by the various refresh icons
+.terminal-page .spinning,
+.lv-page .spinning { animation: spin 1s linear infinite; }
+
+// ─── Interactive terminal tab (demo console: target rail + shell pane) ───
+.term-shell {
+    display: grid;
+    grid-template-columns: 260px 1fr;
+    height: calc(100vh - 220px);
+    min-height: 420px;
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+
+    &__rail {
+        border-right: 1px solid var(--border-soft);
+        overflow-y: auto;
+        padding: $space-2 0;
+    }
+
+    &__grp {
+        padding: $space-2 $space-4 $space-tight;
+        font-size: $text-xs;
+        font-weight: $font-weight-semibold;
+        color: var(--text-ghost);
+    }
+
+    &__hint {
+        padding: $space-2 $space-4;
+        font-size: $text-sm;
+        color: var(--text-faint);
+    }
+
+    &__row {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        width: 100%;
+        padding: $space-2 $space-4;
+        background: transparent;
+        border: none;
+        text-align: left;
+        font-size: $text-sm;
+        color: var(--text-dim);
+        cursor: pointer;
+        transition: background 0.12s, color 0.12s;
+
+        &:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
+        &.is-active { @include status-variant(var(--accent-bright), var(--accent-bg)); }
+        &:disabled { opacity: 0.5; cursor: not-allowed; }
+    }
+
+    &__ico {
+        flex-shrink: 0;
+        color: var(--text-faint);
+    }
+
+    &__dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--text-ghost);
+        flex-shrink: 0;
+
+        &.is-on { background: var(--green); }
+    }
+
+    &__name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    &__sub {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+    }
+
+    &__main {
+        min-width: 0;
+        min-height: 0;
+        display: flex;
+
+        // RemoteTerminal brings drawer chrome — flatten it so the shell pane
+        // joins the rail flush (demo con-main: panes meet on 1px borders)
+        .remote-terminal-container {
+            flex: 1;
+            min-width: 0;
+            border: none;
+            border-radius: 0;
+            box-shadow: none;
+        }
+    }
+
+    &__empty {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: $space-3;
+        padding: $space-6;
+        color: var(--text-faint);
+        text-align: center;
+
+        p {
+            max-width: 400px;
+            margin: 0;
+            font-size: $text-sm;
+            line-height: 1.6;
+        }
+    }
+
+    @media (max-width: $breakpoint-md) {
+        grid-template-columns: 1fr;
+        grid-template-rows: auto 1fr;
+
+        &__rail {
+            border-right: none;
+            border-bottom: 1px solid var(--border-soft);
+            max-height: 180px;
+        }
+    }
+}
+
+// ─── Console frame (panes joined by 1px borders) ──────
+.lv-page {
+    display: flex;
+    flex-direction: column;
+    height: calc(100vh - 220px);
+    min-height: 540px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    overflow: hidden;
+
+    &.fullscreen {
+        position: fixed;
+        inset: 0;
+        z-index: $z-modal;
+        height: 100vh;
+        min-height: 0;
+        border: none;
+        border-radius: 0;
+    }
+}
+
+// ─── Header strip (target picker + stats) ─────────────
+.lv-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: $space-4;
+    padding: $space-2 $space-4;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-soft);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+}
+
+.lv-header-target {
+    display: flex;
+    align-items: center;
+    gap: $space-3;
+    flex-wrap: wrap;
+}
+
+.lv-header-label {
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    color: var(--text-ghost);
+
+    &.is-indented { padding-left: 8px; }
+}
+
+.lv-header-hint {
+    display: inline-flex;
+    align-items: center;
+    gap: $space-1;
+    padding: $space-1 $space-2;
+    background: $warning-bg;
+    border: 1px solid $warning-border;
+    border-radius: $radius-control;
+    color: $warning;
+    font-size: $text-xs;
+
+    svg { flex-shrink: 0; }
+
+    &--info {
+        background: $info-bg;
+        border-color: $info-border;
+        color: $info;
+    }
+}
+
+.lv-header-stats {
+    display: flex;
+    align-items: center;
+    gap: $space-3;
+    flex-wrap: wrap;
+    color: var(--text-faint);
+    font-size: $text-xs;
+}
+
+.lv-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: $space-1;
+    color: var(--text-dim);
+
+    svg { color: var(--text-faint); }
+}
+
+.lv-stat-label {
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    color: var(--text-ghost);
+}
+
+.lv-stat-value {
+    font-size: $text-xs;
+    color: var(--text-dim);
+}
+
+.lv-stat-divider {
+    width: 1px;
+    height: 12px;
+    background: var(--border);
+}
+
+// ─── Inline error banner (flush strip under the header) ─
+.lv-error {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    padding: $space-2 $space-4;
+    background: $danger-bg;
+    border-bottom: 1px solid $danger-border;
+    color: $danger;
+    font-size: $text-xs;
+    flex-shrink: 0;
+
+    > svg { flex-shrink: 0; }
+    > span { flex: 1; }
+
+    button {
+        background: transparent;
+        border: none;
+        color: $danger;
+        cursor: pointer;
+        font-size: $text-lg;
+        line-height: 1;
+        padding: 0 $space-1;
+        opacity: 0.7;
+
+        &:hover { opacity: 1; }
+    }
+}
+
+// ─── Layout: target rail | viewer ─────────────────────
+.lv-layout {
+    display: grid;
+    grid-template-columns: 280px 1fr;
+    gap: 0;
+    flex: 1;
+    min-height: 0;
+
+    @media (max-width: $breakpoint-lg) {
+        grid-template-columns: 1fr;
+        grid-template-rows: 240px 1fr;
+
+        .lv-sidebar {
+            border-right: none;
+            border-bottom: 1px solid var(--border-soft);
+        }
+    }
+}
+
+// ─── Rail (file / unit list) ──────────────────────────
+.lv-sidebar {
+    background: $bg-sidebar;
+    border-right: 1px solid var(--border-soft);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+}
+
+.lv-sidebar-header {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    padding: $space-2;
+    border-bottom: 1px solid var(--border-soft);
+    flex-shrink: 0;
+}
+
+.lv-search {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+
+    .lv-search-icon {
+        position: absolute;
+        left: $space-2;
+        color: var(--text-faint);
+        pointer-events: none;
+    }
+
+    input {
+        width: 100%;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        height: $control-md;
+        border-radius: $radius-control;
+        padding: 0 $space-2 0 $space-8;
+        font-size: $text-sm;
+        color: $text-primary;
+        @include transition(all);
+
+        &::placeholder { color: var(--text-faint); }
+        &:focus {
+            border-color: var(--accent-dim);
+            background: var(--surface);
+        }
+    }
+
+    &.has-no-icon input { padding-left: 8px; }
+}
+
+.lv-sidebar-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: $space-2;
+    scrollbar-width: thin;
+
+    &::-webkit-scrollbar { width: 4px; }
+    &::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: $radius-badge; }
+}
+
+.lv-empty-hint {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: $space-2;
+    padding: $space-6 $space-3;
+    color: var(--text-faint);
+    text-align: center;
+
+    svg { opacity: 0.6; }
+    p { margin: 0; font-size: $text-xs; }
+
+    &.is-compact { padding: 12px; }
+    &.is-medium { min-height: 320px; }
+    &.is-tall { min-height: 400px; }
+
+    &__title {
+        margin: 0;
+        color: var(--text-primary);
+        font-size: $text-lg;
+        font-weight: $font-weight-semibold;
+    }
+}
+
+// ─── Rail group (mono eyebrow header) ─────────────────
+.lv-group {
+    display: flex;
+    flex-direction: column;
+    margin-bottom: $space-1;
+}
+
+.lv-group-header {
+    display: flex;
+    align-items: center;
+    gap: $space-1;
+    padding: $space-2 $space-tight $space-1;
+    background: transparent;
+    border: none;
+    color: var(--text-ghost);
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    cursor: pointer;
+    border-radius: $radius-badge;
+
+    &.is-static { cursor: default; }
+    &__spacer { width: 12px; }
+    @include transition(color);
+
+    &:hover { background: transparent; color: var(--text-faint); }
+
+    > svg:first-of-type { color: inherit; }
+    .lv-group-icon { color: inherit; margin-right: 2px; }
+    > span { flex: 1; text-align: left; }
+}
+
+.lv-group-count {
+    background: transparent;
+    color: var(--text-ghost);
+    padding: 0 $space-hair;
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    line-height: 14px;
+    letter-spacing: 0;
+    text-transform: none;
+}
+
+.lv-group-files {
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+    padding: $space-hair 0 $space-2;
+}
+
+// ─── Target row (demo con-target look) ────────────────
+.lv-file {
+    display: grid;
+    grid-template-columns: 8px 1fr auto;
+    grid-template-rows: auto auto;
+    grid-template-areas:
+        'dot name size'
+        'dot name time';
+    align-items: center;
+    gap: $space-hair $space-2;
+    padding: $space-tight $space-2;
+    background: transparent;
+    border: none;
+    border-radius: $radius-card;
+    color: var(--text-dim);
+    font-size: $text-sm;
+    text-align: left;
+    cursor: pointer;
+    @include transition(background);
+
+    &:hover { background: var(--surface-2); }
+
+    &.active {
+        background: var(--accent-bg);
+
+        .lv-file-name { color: var(--text); font-weight: $font-weight-medium; }
+    }
+
+    &--compact {
+        grid-template-columns: 8px 1fr;
+        grid-template-areas:
+            'dot name'
+            'dot name';
+    }
+}
+
+.lv-file-dot {
+    grid-area: dot;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: $lk-default;
+
+    &.is-accent     { background: var(--accent); }
+    &.kind-error    { background: $lk-error; }
+    &.kind-access   { background: $lk-access; }
+    &.kind-nginx    { background: $lk-nginx; }
+    &.kind-apache   { background: $lk-apache; }
+    &.kind-database { background: $lk-database; }
+    &.kind-php      { background: $lk-php; }
+    &.kind-system   { background: $lk-system; }
+    &.kind-security { background: $lk-security; }
+    &.kind-mail     { background: $lk-mail; }
+}
+
+.lv-file-name {
+    grid-area: name;
+    @include truncate();
+}
+
+.lv-file-size {
+    grid-area: size;
+    font-size: $text-xs;
+    color: var(--text-ghost);
+}
+
+.lv-file-time {
+    grid-area: time;
+    font-size: $text-xs;
+    color: var(--text-ghost);
+}
+
+// ─── Viewer pane ──────────────────────────────────────
+.lv-viewer {
+    background: var(--surface);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-height: 0;
+}
+
+// Session header (demo con-head): kind dot + mono path
+.lv-viewer-path {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    padding: $space-2 $space-4;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border-soft);
+    flex-shrink: 0;
+
+    code {
+        font-family: var(--mono);
+        font-size: $text-xs;
+        color: var(--text-dim);
+        background: transparent;
+        padding: 0;
+        min-width: 0;
+        @include truncate();
+    }
+}
+
+.lv-viewer-path-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: $lk-default;
+    flex-shrink: 0;
+
+    &.kind-error    { background: $lk-error; }
+    &.kind-access   { background: $lk-access; }
+    &.kind-nginx    { background: $lk-nginx; }
+    &.kind-apache   { background: $lk-apache; }
+    &.kind-database { background: $lk-database; }
+    &.kind-php      { background: $lk-php; }
+    &.kind-system   { background: $lk-system; }
+    &.kind-security { background: $lk-security; }
+    &.kind-mail     { background: $lk-mail; }
+}
+
+// ─── Toolbar ──────────────────────────────────────────
+.lv-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: $space-3;
+    padding: $space-2 $space-3;
+    border-bottom: 1px solid var(--border-soft);
+    background: var(--surface);
+    flex-wrap: wrap;
+    flex-shrink: 0;
+}
+
+.lv-toolbar-left,
+.lv-toolbar-right {
+    display: flex;
+    align-items: center;
+    gap: $space-1;
+    flex-wrap: wrap;
+}
+
+.lv-search-field {
+    position: relative;
+    display: flex;
+    align-items: center;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: $radius-card;
+    min-width: 220px;
+    @include transition(all);
+
+    &.is-wide { min-width: 260px; }
+
+    &:focus-within {
+        border-color: var(--accent-dim);
+        background: var(--surface);
+    }
+
+    .lv-search-field-icon {
+        position: absolute;
+        left: $space-3;
+        color: var(--text-faint);
+        pointer-events: none;
+    }
+
+    input {
+        background: transparent;
+        border: none;
+        padding: $space-tight $space-3 $space-tight $space-8;
+        font-size: $text-sm;
+        color: $text-primary;
+        width: 100%;
+
+        &::placeholder { color: var(--text-faint); }
+        &:focus-visible { outline-offset: -2px; }
+    }
+
+    .lv-search-field-clear {
+        position: absolute;
+        right: 6px;
+        background: transparent;
+        border: none;
+        padding: $space-1;
+        color: var(--text-faint);
+        cursor: pointer;
+        border-radius: $radius-badge;
+        display: flex;
+        align-items: center;
+
+        &:hover { background: var(--surface-3); color: var(--text); }
+    }
+}
+
+.lv-select {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: $radius-control;
+    height: $control-md;
+    padding: 0 $space-2;
+    font-size: $text-sm;
+    color: $text-primary;
+    cursor: pointer;
+    @include transition(all);
+
+    &:focus, &:hover {
+        border-color: var(--border-strong);
+    }
+
+    // The Radix trigger (LogToolbar) sizes to its value, not the full-width
+    // form field it defaults to.
+    &.ui-select-trigger {
+        width: auto;
+        gap: $space-1;
+    }
+}
+
+.lv-icon-btn {
+    width: $control-sm;
+    height: $control-sm;
+    background: transparent;
+    border: none;
+    padding: 0;
+    border-radius: $radius-control;
+    color: var(--text-dim);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    @include transition(all);
+
+    &:hover:not(:disabled):not([aria-disabled='true']) {
+        background: var(--surface-2);
+        color: var(--text);
+    }
+    &:disabled,
+    &[aria-disabled='true'] { opacity: 0.4; cursor: not-allowed; }
+
+    &.active {
+        @include status-variant(var(--accent-bright), var(--accent-bg));
+    }
+
+    &.danger:hover:not(:disabled):not([aria-disabled='true']) {
+        @include status-variant($danger, $danger-bg);
+    }
+}
+
+.lv-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: $space-2;
+    height: $control-md;
+    padding: 0 $space-3;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: $radius-control;
+    color: var(--text-dim);
+    font-size: $text-sm;
+    font-weight: $font-weight-medium;
+    cursor: pointer;
+    @include transition(all);
+
+    &:hover:not(:disabled):not([aria-disabled='true']) { color: var(--text); border-color: var(--border-strong); }
+    &:disabled,
+    &[aria-disabled='true'] { opacity: 0.5; cursor: not-allowed; }
+    &.active {
+        background: var(--accent-bg);
+        border-color: var(--accent-dim);
+        color: var(--accent-bright);
+    }
+}
+
+.lv-pulse {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--text-faint);
+
+    &.on {
+        background: var(--green);
+        animation: lv-pulse 1.6s ease-out infinite;
+    }
+}
+
+@keyframes lv-pulse {
+    0%   { opacity: 1; }
+    70%  { opacity: 0.4; }
+    100% { opacity: 1; }
+}
+
+// ─── Content (the log well) ───────────────────────────
+.lv-content {
+    flex: 1;
+    overflow: auto;
+    background: var(--bg-code);
+    font-family: var(--mono);
+    font-size: $text-xs;
+    line-height: 1.65;
+    min-height: 0;
+    scrollbar-width: thin;
+
+    &::-webkit-scrollbar { width: 8px; height: 8px; }
+    &::-webkit-scrollbar-thumb { background: var(--scrollbar-thumb); border-radius: $radius-badge; }
+    &::-webkit-scrollbar-thumb:hover { background: var(--scrollbar-thumb-hover); }
+
+    &.wrap {
+        .lv-line-text { white-space: pre-wrap; word-break: break-word; }
+    }
+    &.nowrap {
+        .lv-line-text { white-space: pre; }
+    }
+}
+
+// Wrapper around the scroll area so the floating LIVE badge can pin to the
+// corner while the log content scrolls underneath.
+.lv-content-wrap {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    display: flex;
+}
+
+// "Pulling live" indicator shown while a log auto-follows its tail.
+.lv-live-badge {
+    position: absolute;
+    top: 10px;
+    right: 16px;
+    z-index: 4;
+    display: inline-flex;
+    align-items: center;
+    gap: $space-tight;
+    padding: $space-1 $space-3;
+    border-radius: $radius-full;
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    color: #fff;
+    background: var(--red, #dc2626);
+    box-shadow: $shadow-raised;
+    pointer-events: none;
+}
+
+.lv-live-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: #fff;
+    animation: lv-live-pulse 1.3s ease-in-out infinite;
+}
+
+@keyframes lv-live-pulse {
+    0%, 100% { opacity: 1; transform: scale(1); }
+    50% { opacity: 0.35; transform: scale(0.65); }
+}
+
+// Terminal / Logs is a full-bleed WORKSPACE, not a page of cards: it renders
+// through layouts/PageLayout in `fill` mode, so the shell already gives it a
+// pinned top bar over a region it manages itself. All this has to do is let the
+// console panes fill that region.
+//
+// They used to be rounded, bordered cards floating inside a `0 16px 16px` inset
+// — the only page in the app framed that way, which read as stray padding plus
+// stray corners. Flush edges instead, exactly like the File Manager.
+.terminal-page {
+    .tab-content {
+        flex: 1;
+        min-height: 0;
+        display: flex;
+        flex-direction: column;
+    }
+
+    .term-shell,
+    .lv-page:not(.fullscreen),
+    .proc-page {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+        // The pane IS the content region now — an outer border and radius would
+        // draw a card edge against the region edge. Internal dividers stay.
+        border: 0;
+        border-radius: 0;
+    }
+
+    // Services is a scrolling card grid rather than a console pane, so it
+    // re-pads itself to the reading inset instead of running to the edges.
+    .svc-page {
+        flex: 1;
+        height: auto;
+        min-height: 0;
+        overflow-y: auto;
+        padding: $space-5 $space-4 $space-8;
+    }
+}
+
+.lv-content-empty {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-faint);
+    text-align: center;
+    padding: $space-8;
+
+    p { margin: 0; max-width: 360px; line-height: 1.5; }
+
+    &.is-medium { min-height: 320px; }
+}
+
+.lv-lines {
+    padding: $space-2 0;
+}
+
+.lv-line {
+    display: flex;
+    align-items: flex-start;
+    padding: 0 $space-4;
+    color: var(--text-code);
+    @include transition(background);
+
+    &:hover { background: fade($accent-primary-raw, 4%); }
+
+    &.sev-fatal { color: $lv-fatal; background: fade($lv-fatal, 6%); }
+    &.sev-error { color: $lv-error; }
+    &.sev-warn  { color: $lv-warn; }
+    &.sev-info  { color: $lv-info; }
+    &.sev-debug { color: $lv-debug; opacity: 0.85; }
+
+    &.sev-fatal:hover { background: fade($lv-fatal, 12%); }
+    &.sev-error:hover { background: fade($lv-error, 8%); }
+    &.sev-warn:hover  { background: fade($lv-warn, 8%); }
+}
+
+.lv-line-no {
+    flex-shrink: 0;
+    width: 52px;
+    padding-right: $space-3;
+    text-align: right;
+    color: var(--text-ghost);
+    user-select: none;
+    font-size: $text-xs;
+    line-height: inherit;
+}
+
+.lv-line-text {
+    flex: 1;
+    min-width: 0;
+}
+
+.lv-match {
+    background: $warning;
+    color: $black;
+    padding: 0 $space-hair;
+    border-radius: $radius-badge;
+    font-weight: $font-weight-semibold;
+}
+
+// ============================================
+// PROCESSES + SERVICES TABS
+// ============================================
+// Both are now a source-header strip stacked over a converged table
+// (components/ProcessTable.jsx, components/serverdetail/ServicesTab.jsx), which
+// brings its own frame — so the tab itself only has to stack and to give the
+// strip an outline it no longer inherits from a console shell.
+.proc-page,
+.svc-page {
+    display: flex;
+    flex-direction: column;
+    gap: $space-3;
+
+    > .lv-header {
+        border: 1px solid var(--border);
+        border-radius: var(--radius-lg);
+    }
+}
+
+.proc-command {
+    font-family: var(--mono);
+    font-size: $text-xs;
+    color: var(--text-code);
+    background: var(--bg-code);
+    border: 1px solid var(--border-soft);
+    padding: $space-3;
+    border-radius: $radius-control;
+    margin: 0;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+}
+
+// ============================================
+// LEGACY (pre-redesign) — still consumed by components/JournalControls.jsx,
+// components/ServiceCard.jsx and StyleGuide.jsx. Keep until those move.
+// .processes-table below is NOT legacy: it is what components/ProcessTable.jsx
+// renders, on Terminal › Processes and in the style guide.
+// ============================================
+
+.journal-container {
+    display: flex;
+    flex-direction: column;
+    gap: $space-6;
+    height: calc(100vh - 280px);
+    min-height: 500px;
+}
+
+.journal-controls {
+    display: flex;
+    align-items: flex-end;
+    gap: $space-4;
+    flex-wrap: wrap;
+
+    .control-group {
+        display: flex;
+        flex-direction: column;
+        gap: $space-2;
+
+        label {
+            font-size: $text-xs;
+            font-weight: $font-weight-medium;
+            color: $text-secondary;
+        }
+
+        input,
+        .ui-select-trigger {
+            min-height: $control-md;
+            padding: 0 $space-3;
+            border: 1px solid $border-subtle;
+            border-radius: $radius-control;
+            background: $bg-card;
+            font-size: $text-xs;
+        }
+
+        input {
+            width: 200px;
+        }
+
+        .ui-select-trigger {
+            height: auto;
+            min-width: 120px;
+        }
+    }
+}
+
+.input-with-suggestions {
+    display: flex;
+    flex-direction: column;
+    gap: $space-2;
+}
+
+.quick-units {
+    display: flex;
+    flex-wrap: wrap;
+    gap: $space-1;
+}
+
+.unit-chip {
+    min-height: $control-sm;
+    padding: 0 $space-3;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-control;
+    background: $bg-card;
+    font-size: $text-xs;
+    color: $text-secondary;
+    cursor: pointer;
+    transition: all 0.15s ease;
+
+    &:hover {
+        border-color: $accent-primary;
+        color: $accent-primary;
+    }
+
+    &.active {
+        background: $accent-primary;
+        border-color: $accent-primary;
+        color: white;
+    }
+}
+
+.journal-source-notice {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    padding: $space-2 $space-4;
+    background: $bg-card;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-control;
+    font-size: $text-xs;
+    color: $text-secondary;
+    margin-top: -$space-4;
+
+    svg { stroke: currentColor; fill: none; stroke-width: 2; flex-shrink: 0; }
+    strong { color: $text-primary; }
+}
+
+.journal-viewer {
+    flex: 1;
+    background: var(--bg-code);
+    border-radius: $radius-card;
+    overflow: auto;
+    padding: 1rem;
+
+    pre {
+        margin: 0;
+        font-family: $font-mono;
+        font-size: $text-xs;
+        line-height: 1.4;
+        color: var(--text-code);
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+    }
+}
+
+.processes-container {
+    display: flex;
+    flex-direction: column;
+    gap: $space-6;
+}
+
+.processes-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: $space-4;
+    flex-wrap: wrap;
+
+    .toolbar-left,
+    .toolbar-right {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+    }
+
+    select {
+        padding: $space-1 $space-2;
+        border: 1px solid $border-subtle;
+        border-radius: $radius-badge;
+        background: $bg-card;
+        font-size: $text-xs;
+    }
+}
+
+// `.processes-table` is the DataTable wrap; only cell content is styled here.
+.processes-table {
+    .sk-dtable { min-width: 800px; } // scrolls inside the wrap on narrow screens
+
+    .process-name {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    .usage-cell {
+        position: relative;
+
+        .usage-bar {
+            position: absolute;
+            left: 0;
+            bottom: 0;
+            height: 3px;
+            border-radius: $radius-badge;
+            opacity: 0.4;
+
+            &.cpu {
+                background: $accent-primary;
+            }
+
+            &.memory {
+                background: #a855f7;
+            }
+        }
+
+        span {
+            position: relative;
+            font-size: $text-xs;
+        }
+    }
+
+    .action-buttons {
+        display: flex;
+        gap: $space-1;
+        align-items: center;
+    }
+
+    .process-action-button {
+        width: $control-sm;
+        height: $control-sm;
+    }
+}
+
+.process-details-panel {
+    background: $bg-card;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-card;
+    overflow: hidden;
+
+    .panel-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: $space-4;
+        border-bottom: 1px solid $border-subtle;
+
+        h3 {
+            font-size: $text-md;
+            font-weight: $font-weight-semibold;
+            margin: 0;
+        }
+    }
+
+    .panel-body {
+        padding: $space-4;
+    }
+
+    .details-grid {
+        display: grid;
+        grid-template-columns: repeat(auto-fill, minmax(180px, 1fr));
+        gap: $space-4;
+    }
+
+    .detail-item {
+        display: flex;
+        flex-direction: column;
+        gap: $space-1;
+
+        .detail-label {
+            font-size: $text-xs;
+            color: $text-tertiary;
+        }
+
+        .detail-value {
+            font-size: $text-xs;
+            font-weight: $font-weight-medium;
+
+            &.mono {
+                font-family: $font-mono;
+            }
+        }
+    }
+
+    .command-line {
+        margin-top: $space-4;
+        padding-top: $space-4;
+        border-top: 1px solid $border-subtle;
+
+        .detail-label {
+            display: block;
+            font-size: $text-xs;
+            color: $text-tertiary;
+            margin-bottom: $space-1;
+        }
+
+        code {
+            display: block;
+            padding: $space-2;
+            background: $bg-hover;
+            border-radius: $radius-badge;
+            font-family: $font-mono;
+            font-size: $text-xs;
+            word-break: break-all;
+        }
+    }
+}
+
+.services-container {
+    display: flex;
+    flex-direction: column;
+    gap: $space-6;
+}
+
+.services-toolbar {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+
+    .btn svg {
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 2;
+    }
+}
+
+.service-card {
+    background: $bg-card;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-card;
+    padding: $space-4;
+    display: flex;
+    flex-direction: column;
+    gap: $space-2;
+    flex: 1 1 240px;
+    min-width: 240px;
+
+    .service-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: $space-4;
+
+        .service-info {
+            display: flex;
+            align-items: center;
+            gap: $space-2;
+
+            .status-dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                flex-shrink: 0;
+
+                &.success {
+                    background: $success;
+                }
+
+                &.danger {
+                    background: $danger;
+                }
+
+                &.warning {
+                    background: $warning;
+                }
+
+                &.secondary {
+                    background: $text-tertiary;
+                }
+            }
+
+            h4 {
+                font-size: $text-xs;
+                font-weight: $font-weight-semibold;
+                margin: 0;
+            }
+        }
+    }
+
+    .service-description {
+        font-size: $text-xs;
+        color: $text-secondary;
+        margin: 0;
+    }
+
+    .service-meta {
+        display: flex;
+        gap: $space-4;
+        font-size: $text-xs;
+        color: $text-tertiary;
+
+        .meta-label {
+            color: $text-secondary;
+        }
+    }
+
+    .service-actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: $space-2;
+        margin-top: auto;
+        padding-top: $space-3;
+        border-top: 1px solid $border-subtle;
+
+        .size-8,
+        button {
+            min-width: 64px;
+        }
+    }
+}
+
+// Modal adjustments for logs
+
+.modal-log-viewer {
+    max-height: 500px;
+    overflow: auto;
+    background: var(--bg-code);
+    border-radius: $radius-control;
+    padding: 1rem;
+
+    pre {
+        margin: 0;
+        font-family: $font-mono;
+        font-size: $text-xs;
+        line-height: 1.4;
+        color: var(--text-code);
+        white-space: pre-wrap;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+    }
+}

@@ -78,8 +78,9 @@ cat > .env << 'EOF'
 SECRET_KEY=dev-secret-key-change-in-production
 JWT_SECRET_KEY=dev-jwt-key-change-in-production
 DATABASE_URL=sqlite:///backend/instance/serverkit.db
-CORS_ORIGINS=http://localhost,http://localhost:3000,http://localhost:5173
+CORS_ORIGINS=http://localhost:41921,http://127.0.0.1:41921,http://localhost:47927,http://127.0.0.1:47927
 FLASK_ENV=development
+PORT=47927
 EOF
 
 # Create instance directory
@@ -96,17 +97,17 @@ export $(cat ../.env | xargs)
 python run.py
 ```
 
-Backend will be available at: `http://localhost:5000`
+Backend will be available at: `http://localhost:47927`
 
 ### Step 5: Run Frontend (Terminal 2)
 
 ```bash
 cd ~/ServerKit/frontend
 npm install
-npm run dev
+npm run dev -- --host 127.0.0.1 --port 41921 --strictPort
 ```
 
-Frontend will be available at: `http://localhost:5173`
+Frontend will be available at: `http://localhost:41921`
 
 ---
 
@@ -114,64 +115,27 @@ Frontend will be available at: `http://localhost:5173`
 
 Use this for quick UI testing. Note: System management features (PHP install, firewall, etc.) won't work.
 
-### docker-compose.dev.yml
-
-Create this file in the project root:
-
-```yaml
-# Development docker-compose - FOR TESTING UI ONLY
-# System management features won't work in this mode
-
-services:
-  backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    container_name: serverkit-backend-dev
-    environment:
-      - FLASK_ENV=development
-      - SECRET_KEY=dev-secret-key
-      - JWT_SECRET_KEY=dev-jwt-key
-      - DATABASE_URL=sqlite:////app/instance/serverkit.db
-      - CORS_ORIGINS=http://localhost,http://localhost:3000
-    ports:
-      - "5000:5000"
-    volumes:
-      - ./backend:/app
-      - dev-data:/app/instance
-    networks:
-      - serverkit-dev
-
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile.dev
-    container_name: serverkit-frontend-dev
-    environment:
-      - VITE_API_URL=http://localhost:5000
-    ports:
-      - "3000:3000"
-    volumes:
-      - ./frontend:/app
-      - /app/node_modules
-    depends_on:
-      - backend
-    networks:
-      - serverkit-dev
-
-networks:
-  serverkit-dev:
-    driver: bridge
-
-volumes:
-  dev-data:
-```
-
-### Run with Docker Compose
+The repository's `docker-compose.yml` already does this — it builds the
+all-in-one image from `Dockerfile` (gunicorn serving the API, the SPA and
+websockets together) and publishes it on port 5000.
 
 ```bash
-docker compose -f docker-compose.dev.yml up --build
+cp .env.example .env    # set SECRET_KEY / JWT_SECRET_KEY
+docker compose up -d --build
 ```
+
+Then open http://localhost:5000. Override the published port with
+`SERVERKIT_HTTP_PORT` in `.env` if 5000 is taken.
+
+```bash
+docker compose logs -f          # follow the panel log
+docker compose down             # stop, keep the database volume
+docker compose down -v          # stop and destroy the database
+```
+
+There is no hot reload in this mode — the SPA is a production build baked into
+the image, so a frontend change needs `docker compose up -d --build`. For an
+edit-refresh loop, use Option 1 (Vite HMR + Flask reloader).
 
 ---
 
@@ -182,8 +146,8 @@ Add this to `.devcontainer/devcontainer.json`:
 ```json
 {
   "name": "ServerKit Dev",
-  "dockerComposeFile": "../docker-compose.dev.yml",
-  "service": "backend",
+  "dockerComposeFile": "../docker-compose.yml",
+  "service": "serverkit",
   "workspaceFolder": "/app",
   "customizations": {
     "vscode": {
@@ -194,8 +158,8 @@ Add this to `.devcontainer/devcontainer.json`:
       ]
     }
   },
-  "forwardPorts": [5000, 3000],
-  "postCreateCommand": "pip install -r requirements.txt"
+  "forwardPorts": [5000],
+  "postCreateCommand": "pip install -r backend/requirements.txt"
 }
 ```
 
@@ -236,7 +200,7 @@ To test PHP installation, firewall, etc. locally:
 ### Port already in use
 ```bash
 # Find what's using the port
-sudo lsof -i :5000
+sudo lsof -i :47927
 # Kill it
 sudo kill -9 <PID>
 ```
@@ -251,4 +215,91 @@ sudo usermod -aG docker $USER
 ```bash
 # Remove the lock file
 rm backend/instance/serverkit.db-journal
+```
+
+---
+
+## Exposing Your Local Control Plane (ngrok)
+
+When developing locally on Windows/WSL you may want a remote ServerKit agent (or
+a Docker host on another machine) to connect back to your machine. The `dev.sh`
+and `dev.ps1` scripts include a `tunnel` mode that starts the backend, frontend,
+and an ngrok tunnel pointed at the active backend port printed by the launcher.
+
+### Prerequisites
+
+1. Install ngrok and authenticate once:
+
+   ```bash
+   # macOS / Linux / WSL
+   brew install ngrok/ngrok/ngrok    # or: snap install ngrok
+   ngrok config add-authtoken <YOUR_TOKEN>
+   ```
+
+   ```powershell
+   # Windows
+   choco install ngrok               # or: scoop install ngrok
+   ngrok config add-authtoken <YOUR_TOKEN>
+   ```
+
+2. (Optional) Reserve a domain in the ngrok dashboard so the URL stays stable
+   across restarts.
+
+### Start with a tunnel
+
+```bash
+# Linux / macOS / WSL
+./dev.sh tunnel
+```
+
+```powershell
+# Windows
+.\dev.ps1 tunnel
+```
+
+The public ngrok URL is printed in green once the tunnel is up. Use it as the
+`--server` argument when registering an agent:
+
+```bash
+serverkit-agent register \
+  --token "sk_reg_xxx" \
+  --server "https://<your-tunnel>.ngrok-free.app"
+```
+
+### Optional environment variables
+
+| Variable | Purpose |
+|----------|---------|
+| `NGROK_DOMAIN` | Use a reserved ngrok domain (e.g. `my-app.ngrok-free.app`). |
+| `NGROK_AUTHTOKEN` | Override the authtoken (otherwise the one stored by `ngrok config` is used). |
+| `CORS_ORIGINS` | Override CORS allow-list. The script defaults include `https://*.ngrok-free.app`, `https://*.ngrok.app`, `https://*.ngrok.io`. |
+
+---
+
+## Quick Start with WSL2 (Helper Script)
+
+If you're on Windows and using WSL2 Ubuntu/Debian, you can skip the manual
+steps above and use the bundled setup helper:
+
+```bash
+# from inside WSL, in the cloned repo
+bash scripts/setup-wsl.sh           # full setup
+bash scripts/setup-wsl.sh --check   # dry-run / diagnostics only
+```
+
+The script will:
+
+- Detect WSL and warn if the repo lives under `/mnt/c` (slow file I/O for hot-reload).
+- Verify Ubuntu/Debian and install missing apt packages
+  (`python3`, `python3-venv`, `python3-pip`, `nodejs`, `npm`, `git`, `curl`).
+- Create `backend/venv` and install Python requirements.
+- Run `npm install` in `frontend/`.
+- Copy `backend/.env.example` to `backend/.env` if missing.
+- Print WSL-specific tips (localhost forwarding, polling reloader, ngrok).
+
+Once it finishes:
+
+```bash
+./dev.sh           # start backend + frontend
+./dev.sh tunnel    # also expose backend via ngrok (see section above)
 ```

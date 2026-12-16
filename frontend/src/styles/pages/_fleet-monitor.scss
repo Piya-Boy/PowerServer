@@ -1,0 +1,123 @@
+// ============================================
+// FLEET PAGES (Agent Fleet + the fleet panels on /monitoring)
+// ============================================
+//
+// The statbox / predbox / warnrow rules below outlived the standalone Fleet
+// Monitor page: the Capacity section on /monitoring still renders them under
+// the same class names.
+
+// KPI band. The grid used to be re-declared here, and a previous rebuild lost
+// the rule and left the tiles stacked full-width — the same failure Git hit
+// again with a `dom-kpis` class that no stylesheet ever defined. The page uses
+// the <KpiBand> primitive now, so there is one definition of the grid and no
+// copy of it to lose. Only the page's own spacing stays.
+
+// Amber warning row (queued commands, forecast errors)
+.fleet-warnrow {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: $space-2;
+    padding: $space-3;
+    background: $warning-bg;
+    border: 1px solid $warning-border;
+    border-radius: $radius-control;
+    color: $warning;
+    font-size: $text-xs;
+}
+
+// Accent-washed icon chip (discovery cards)
+.fleet-ico {
+    display: inline-flex;
+    padding: $space-2;
+    border-radius: $radius-control;
+    @include status-variant(var(--accent-bright), var(--accent-bg));
+}
+
+// Small centered stat box (diagnostics, forecast)
+.fleet-statbox {
+    padding: $space-3;
+    background: $bg-elevated;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-control;
+    text-align: center;
+
+    &.is-green { background: $success-bg; border-color: $success-border; }
+    &.is-red { background: $danger-bg; border-color: $danger-border; }
+    &.is-amber { background: $warning-bg; border-color: $warning-border; }
+}
+
+.fleet-statrow {
+    background: $bg-elevated;
+    border: 1px solid $border-subtle;
+}
+
+// Capacity-forecast prediction tiles
+.fleet-predbox {
+    padding: $space-4;
+    border-radius: $radius-card;
+    border: 1px solid $border-default;
+
+    &.is-red { background: $danger-bg; border-color: $danger-border; }
+    &.is-amber { background: $warning-bg; border-color: $warning-border; }
+}
+
+// The heatmap grid that used to live here is gone: colour-coded cells were a
+// read-only view of the same numbers the Host health cards on /monitoring now
+// show, and those cards are clickable — they re-scope the page to that server.
+
+// Fleet doctor rollup card — checks-by-status per server on the
+// Agent Fleet dashboard, consuming the same rows as the Doctor panel.
+.fleet-doctor-rollup {
+    margin-bottom: $space-4;
+
+    .card-header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+    }
+
+    &__summary {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: $space-2;
+        margin-bottom: $space-3;
+    }
+
+    &__note {
+        margin-left: auto;
+        font-size: $text-xs;
+        color: $text-secondary;
+    }
+
+    &__servers {
+        display: flex;
+        flex-direction: column;
+        gap: $space-2;
+    }
+
+    &__server {
+        display: flex;
+        align-items: center;
+        gap: $space-3;
+        width: 100%;
+        padding: $space-2 $space-3;
+        background: $bg-elevated;
+        border: 1px solid $border-subtle;
+        border-radius: $radius-control;
+        cursor: pointer;
+        text-align: left;
+        transition: border-color 0.12s ease;
+
+        &:hover { border-color: $border-default; }
+
+        &-name { font-weight: $font-weight-semibold; }
+
+        &-counts {
+            margin-left: auto;
+            font-size: $text-xs;
+            color: $text-secondary;
+        }
+    }
+}

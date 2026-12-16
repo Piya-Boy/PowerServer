@@ -1,6 +1,9 @@
 id: minio
 name: MinIO
 version: "2024-01"
+revision: 2
+installable: false
+unavailable_reason: The pinned MinIO image requires registry access. New installs are paused until the image is verified.
 description: High-performance, S3-compatible object storage for cloud-native applications
 icon: https://serverkit.ai/imgs/template-icons/minio.png
 website: https://min.io
@@ -9,6 +12,13 @@ categories:
   - storage
   - s3
   - cloud
+
+endpoint:
+  service: minio
+  protocol: http
+  port_var: CONSOLE_PORT
+  path: /
+  timeout: 120
 
 variables:
   - name: API_PORT
@@ -38,10 +48,23 @@ ports:
     protocol: tcp
     description: Web console
 
+# What an app gets through `fromService` (plan 86 §C1): reachable over the
+# shared service network by container name. Access keys are not offered
+# here: the root credentials are never handed to an app.
+connection:
+  port: 9000
+  properties:
+    endpoint: "http://{host}:{port}"
+    region: us-east-1
+
 volumes:
   - name: data
     path: /data
     description: Object storage data
+
+requirements:
+  memory: 1GB
+  storage: 20GB
 
 compose:
   services:

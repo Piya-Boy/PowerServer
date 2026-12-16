@@ -1,10 +1,16 @@
+// Capture the host's singleton vendor instances for runtime-loaded extension
+// bundles BEFORE anything else runs.
+import './plugins/runtime/vendorShare'
 import React from 'react'
 import ReactDOM from 'react-dom/client'
 import App from './App.jsx'
-import './styles/main.less'
+import ErrorBoundary from './components/ErrorBoundary.jsx'
+import './styles/main.scss'
 
 ReactDOM.createRoot(document.getElementById('root')).render(
     <React.StrictMode>
-        <App />
+        <ErrorBoundary>
+            <App />
+        </ErrorBoundary>
     </React.StrictMode>,
 )

@@ -1,0 +1,32 @@
+// Server Templates page styles
+
+.server-templates-page {
+    // Wider columns than the catalog default: the facts line spells out three
+    // counts, and at the default width it truncates mid-word.
+    .server-templates-library {
+        grid-template-columns: repeat(auto-fill, minmax(min(420px, 100%), 1fr));
+    }
+
+    .server-select-list {
+        display: flex;
+        flex-direction: column;
+        gap: $space-1;
+        max-height: 300px;
+        overflow-y: auto;
+    }
+
+    .server-select-item {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        padding: $space-2 $space-4;
+        border-radius: $radius-control;
+        cursor: pointer;
+        transition: background-color 0.15s;
+
+        &:hover { background: $bg-hover; }
+    }
+}
+
+// Semantic layouts and controls; declarations preserved from the legacy compatibility layer.
+.server-template-error-actions { display: flex; gap: 0.5rem; }

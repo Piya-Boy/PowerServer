@@ -17,10 +17,10 @@ chmod +x ./scripts/dev/*.sh
 ./scripts/dev/setup-wsl.sh
 
 # 3. Start dev servers
-./scripts/dev/start.sh
+./dev.sh
 ```
 
-Open http://localhost:5173 — login: `admin` / `admin`
+Open http://localhost:41921 — login: `admin` / `admin`
 
 > **Troubleshooting:** If you get `bad interpreter` error, fix line endings:
 > ```bash
@@ -31,15 +31,20 @@ Open http://localhost:5173 — login: `admin` / `admin`
 
 ```bash
 ./scripts/dev/setup-linux.sh
-./scripts/dev/start.sh
+./dev.sh
 ```
 
 ### Docker
 
 ```bash
 ./scripts/dev/dev.bat up   # Windows
-docker compose -f docker-compose.dev.yml up --build  # Linux/Mac
+docker compose up -d --build  # Linux/Mac
 ```
+
+The compose stack runs the all-in-one panel container (`Dockerfile`) on
+http://localhost:5000. It has no access to the host, so system-management
+features (packages, firewall, systemd, host nginx) are unavailable — use
+`./dev.sh` for those.
 
 ---
 
@@ -47,7 +52,7 @@ docker compose -f docker-compose.dev.yml up --build  # Linux/Mac
 
 | Task | Command |
 |------|---------|
-| Start both | `./scripts/dev/start.sh` |
+| Start both | `./dev.sh` |
 | Backend only | `cd backend && source venv/bin/activate && python run.py` |
 | Frontend only | `cd frontend && npm run dev` |
 | Build frontend | `cd frontend && npm run build` |
@@ -72,6 +77,7 @@ docker compose -f docker-compose.dev.yml up --build  # Linux/Mac
 git clone https://github.com/YOUR_USERNAME/ServerKit.git
 cd ServerKit
 git remote add upstream https://github.com/jhd3197/ServerKit.git
+git checkout dev
 ```
 
 ### Backend Setup
@@ -114,7 +120,7 @@ ServerKit/
 │   │   ├── components/    # Reusable components
 │   │   ├── pages/         # Page components
 │   │   ├── services/      # API client
-│   │   └── styles/        # LESS stylesheets
+│   │   └── styles/        # SCSS stylesheets
 │   ├── package.json
 │   └── vite.config.js
 │
@@ -136,7 +142,7 @@ ServerKit/
 - `frontend/src/pages/` - Page components
 - `frontend/src/components/` - Shared components
 - `frontend/src/services/api.js` - API client
-- `frontend/src/styles/` - LESS stylesheets
+- `frontend/src/styles/` - SCSS stylesheets
 
 ---
 
@@ -200,7 +206,7 @@ def get_system_stats() -> dict:
 - Use functional components with hooks
 - Use meaningful component and variable names
 - Keep components focused and small
-- Use LESS for styling (not inline styles)
+- Use SCSS for styling (not inline styles)
 
 ```jsx
 const ServerStats = ({ serverId }) => {
@@ -216,24 +222,24 @@ const ServerStats = ({ serverId }) => {
 };
 ```
 
-### LESS/CSS (Styles)
+### SCSS/CSS (Styles)
 
 - Use the existing design system variables
 - Follow BEM-like naming conventions
 - Keep specificity low
 - Use the component/page file structure
 
-```less
+```scss
 .notification-card {
-  background: @card-bg;
-  border-radius: @border-radius-md;
+  background: $bg-card;
+  border-radius: $radius-md;
 
   &__header {
-    padding: @spacing-md;
+    padding: $spacing-md;
   }
 
   &--expanded {
-    border-color: @primary-color;
+    border-color: $primary-color;
   }
 }
 ```
@@ -254,9 +260,29 @@ pytest --cov=app  # With coverage
 
 ```bash
 cd frontend
-npm test
-npm run test:coverage  # With coverage
+npm run lint     # ESLint
+npm run build    # Production build (compile check)
 ```
+
+> There is no frontend unit-test suite yet — linting and a clean production
+> build are the current gate. See `dev.ps1 validate` / `dev.sh validate` below
+> for the full pre-submit check.
+
+### Validate Before Submitting
+
+Run the dev validation suite to check for common issues:
+
+```powershell
+# Windows
+.\dev.ps1 validate
+```
+
+```bash
+# Linux/macOS
+./dev.sh validate
+```
+
+This runs eslint, bandit (security scanner), pytest, and a frontend production build.
 
 ### Manual Testing
 
@@ -276,7 +302,7 @@ Before submitting, test your changes:
 1. **Update your fork:**
    ```bash
    git fetch upstream
-   git rebase upstream/main
+   git rebase upstream/dev
    ```
 
 2. **Push your branch:**
@@ -285,9 +311,11 @@ Before submitting, test your changes:
    ```
 
 3. **Create Pull Request:**
-   - Go to GitHub and create a PR
+   - Go to GitHub and create a PR **targeting the `dev` branch** (not `main`)
    - Fill out the PR template
    - Link any related issues
+
+> **Important:** All PRs should target the `dev` branch, not `main`. The `main` branch is reserved for stable releases.
 
 4. **PR Description:**
    - Describe what changed and why
@@ -303,6 +331,25 @@ Before submitting, test your changes:
 - [ ] Updated documentation if needed
 - [ ] No console errors or warnings
 - [ ] Tested on multiple browsers (for frontend)
+
+### Changelog and release notes
+
+For user-facing changes, add a short note to `CHANGELOG.md` under `Unreleased`.
+Use `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed`, or `Security`, with
+each category appearing only once per version. Explain the behavior users gain
+or the problem fixed; include upgrade actions for incompatible changes. Internal
+refactors and test-only changes do not normally need an entry.
+
+When preparing a stable release, move only the changes included in that release
+into a `## [X.Y.Z] - YYYY-MM-DD` section, newest first. Verify the version against
+the release tag and the date against its actual UTC publication date; do not
+invent dates for untagged development versions. Add the release link and a
+comparison with the previous published panel tag. Keep subsequent development
+work under `Unreleased` and update its comparison base. GitHub release notes
+should include that version's summary or link directly to its changelog section.
+
+Check the notes against the release's commit range before publishing. A version
+bump alone is not evidence that a release was published.
 
 ### Review Process
 

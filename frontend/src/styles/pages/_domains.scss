@@ -1,0 +1,506 @@
+// ============================================
+// DOMAINS PAGE (redesign — top-bar layout, see docs/REDESIGN_MAP.md)
+// ============================================
+
+.domains-page {
+    display: flex;
+    flex-direction: column;
+}
+
+.domains-body {
+    width: 100%;
+}
+
+// Table card
+.dom-card {
+    background: var(--surface);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    overflow: hidden;
+}
+
+// Domain cell bits
+.dom-fav {
+    width: 30px;
+    height: 30px; // geometry: icon tile
+    border-radius: $radius-card;
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+    @include status-variant(var(--accent-bright), var(--accent-bg));
+}
+
+.dom-primary {
+    margin-left: $space-2;
+    padding: 1px $space-tight;
+    border-radius: $radius-badge;
+    @include status-variant(var(--accent-bright), var(--accent-bg));
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+}
+
+.dom-dash {
+    color: var(--text-ghost);
+    font-size: $text-xs;
+}
+
+.dom-chev { color: var(--text-ghost); }
+
+// "Managed" chip — a provider zone ServerKit has adopted for record/ops management.
+.dom-managed {
+    margin-left: $space-2;
+    padding: 1px $space-tight;
+    border-radius: $radius-badge;
+    @include status-variant($success, $success-bg);
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+}
+
+// Registration expiry, coloured by urgency.
+.dom-expiry {
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+
+    &--green { color: $success; }
+    &--amber { color: $warning; }
+    &--red { color: $danger; }
+
+    // The relative form ("in 4 months") under the absolute date: the date is
+    // what you copy, the relative is what you judge.
+    &__rel {
+        font-size: $text-xs;
+        color: var(--text-ghost);
+        margin-top: 1px;
+    }
+}
+
+// SSL-expiry cell: the number plus a 90-day track, so a column of them reads
+// as a risk profile rather than a column of numbers to compare by hand.
+.dom-meter {
+    display: flex;
+    flex-direction: column;
+    gap: $space-tight;
+    min-width: 0;
+    font-size: $text-xs;
+
+    &__bar {
+        display: block;
+        height: 4px;
+        border-radius: $radius-badge;
+        background: var(--surface-3);
+        overflow: hidden;
+
+        i {
+            display: block;
+            height: 100%;
+            border-radius: $radius-badge;
+            opacity: 0.85;
+        }
+    }
+}
+
+// Inline per-row actions (DNS records / Cloudflare) for provider domains.
+.dom-row-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: $space-2;
+}
+
+// Notice when a connected token couldn't enumerate its zones (e.g. scoped token).
+.dom-portfolio-note {
+    display: flex;
+    align-items: center;
+    gap: $space-2;
+    margin-bottom: $space-3;
+    padding: $space-2 $space-3;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-control;
+    background: fade($warning-raw, 8%);
+    font-size: $text-xs;
+    color: $text-secondary;
+
+    svg { color: $warning; flex-shrink: 0; }
+    strong { color: $text-primary; }
+}
+
+// DNS records panel inside the Domains drawer (DomainDnsPanel) — the unified
+// inline DNS experience for both app domains and provider zones.
+.ddp {
+    display: flex;
+    flex-direction: column;
+    gap: $space-3;
+
+    &__head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: $space-3;
+    }
+
+    &__title {
+        margin: 0;
+        font-size: $text-xs;
+        font-weight: $font-weight-semibold;
+        color: $text-primary;
+    }
+
+    &__count { color: $text-tertiary; }
+
+    &__head-actions { display: flex; align-items: center; gap: $space-2; }
+
+    &__hint {
+        margin: 0;
+        font-size: $text-xs;
+        color: $text-tertiary;
+    }
+
+    &__msg {
+        margin: 0;
+        padding: $space-4;
+        text-align: center;
+        font-size: $text-xs;
+        color: $text-tertiary;
+        background: var(--surface-2);
+        border-radius: $radius-control;
+
+        &--error { color: $danger; }
+    }
+
+    &__form {
+        display: flex;
+        flex-direction: column;
+        gap: $space-3;
+        padding: $space-3;
+        border: 1px solid $border-subtle;
+        border-radius: $radius-control;
+        background: var(--surface-2);
+    }
+
+    &__form-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: $space-2;
+    }
+
+    &__proxy-toggle {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        font-size: $text-xs;
+        color: $text-secondary;
+        cursor: pointer;
+    }
+
+    &__table-wrap { width: 100%; }
+
+    // Fixed layout so the table never overflows the drawer — narrow columns get a
+    // set width, Name + Content share the rest and ellipsis-truncate (full value
+    // on hover via title), so there's no horizontal scroll.
+    &__table {
+        width: 100%;
+        table-layout: fixed;
+
+        td, th { white-space: nowrap; }
+    }
+
+    &__c-type { width: 58px; }
+    &__c-ttl { width: 76px; }
+    &__c-proxy { width: 116px; }
+    &__c-src { width: 100px; }
+
+    &__c-name,
+    &__content {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    &__ssl {
+        display: flex;
+        align-items: center;
+        gap: $space-tight;
+        margin: 0;
+        font-size: $text-xs;
+        color: $success;
+
+        svg { flex-shrink: 0; }
+    }
+
+    &__proxy {
+        display: inline-flex;
+        align-items: center;
+        gap: $space-1;
+        font-size: $text-xs;
+        color: $text-tertiary;
+
+        &--on { color: #f6821f; font-weight: $font-weight-medium; }
+    }
+
+    &__src {
+        font-size: $text-xs;
+        font-weight: $font-weight-medium;
+        color: $text-tertiary;
+        padding: 1px $space-tight;
+        border-radius: $radius-full;
+        background: var(--surface-2);
+
+        &--sk { color: $success; background: $success-bg; }
+    }
+
+    &__foot {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        flex-wrap: wrap;
+        padding-top: $space-2;
+        border-top: 1px solid $border-subtle;
+    }
+
+    // Per-record actions column — "Make dynamic" / Dynamic-host controls.
+    &__c-act { width: 168px; text-align: right; }
+
+    &__dynwrap {
+        display: inline-flex;
+        align-items: center;
+        justify-content: flex-end;
+        gap: $space-tight;
+    }
+
+    // "Dynamic" badge on a record that is a token-updatable DDNS host.
+    &__dyn {
+        display: inline-flex;
+        align-items: center;
+        gap: $space-1;
+        padding: 1px $space-2;
+        border-radius: $radius-full;
+        font-size: $text-xs;
+        font-weight: $font-weight-medium;
+        @include status-variant(var(--accent-bright), var(--accent-bg));
+
+        svg { flex-shrink: 0; }
+    }
+
+    &__iconbtn { padding-inline: $space-2; }
+    &__stopbtn { color: $danger; }
+
+    // Inline propagation results (moved from the retired DNS Zones page).
+    &__prop {
+        display: flex;
+        flex-direction: column;
+        padding: $space-2 $space-3;
+        background: var(--surface-2);
+        border-radius: $radius-control;
+    }
+
+    &__prop-row {
+        display: flex;
+        align-items: center;
+        gap: $space-2;
+        padding: $space-2 0;
+        font-size: $text-xs;
+        border-bottom: 1px solid $border-subtle;
+
+        &:last-child { border-bottom: none; }
+    }
+
+    &__prop-ip { color: $text-tertiary; }
+
+    &__prop-res {
+        margin-left: auto;
+        font-family: var(--mono);
+        font-size: $text-xs;
+        color: $text-secondary;
+    }
+}
+
+// ── Detail drawer body ──────────────────────────────────────
+// Header actions live in the drawer head (top-right); pad past the close "×".
+.dom-drawer__headeractions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+    gap: $space-2;
+    padding-right: $space-8;
+}
+
+.dom-drawer {
+    // Inset comes from .sk-drawer__body (padded by default).
+    display: flex;
+    flex-direction: column;
+    gap: $space-5;
+
+    &__actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: $space-2;
+    }
+
+    &__section { display: flex; flex-direction: column; align-items: flex-start; gap: $space-2; }
+    &__sectiontitle {
+        margin: 0;
+        font-size: $text-base;
+        font-weight: $font-weight-semibold;
+        color: $text-primary;
+    }
+    &__hint { margin: 0; font-size: $text-xs; color: $text-tertiary; }
+
+    &__danger {
+        padding-top: $space-4;
+        border-top: 1px solid var(--border-soft);
+    }
+}
+
+// ── Inline DNS records table inside the domain drawer ────────
+.dom-dns {
+    width: 100%;
+
+    &__count {
+        margin-left: $space-2;
+        font-size: $text-xs;
+        font-weight: $font-weight-normal;
+        color: var(--text-faint);
+    }
+
+    &__error { color: var(--red); }
+
+    &__table {
+        width: 100%;
+        background: var(--surface);
+        border: 1px solid var(--border-soft);
+        border-radius: var(--radius);
+        overflow: hidden;
+    }
+
+    &__col-type { width: 70px; }
+    &__col-ttl { width: 70px; }
+
+    // Truncate long record values (e.g. TXT/SPF) to keep the table dense
+    &__value {
+        max-width: 280px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--text);
+    }
+}
+
+.dom-specs {
+    &__value { margin-top: $space-2; }
+
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: $space-3;
+
+    @media (max-width: $breakpoint-sm) { grid-template-columns: 1fr; }
+}
+
+.dom-delete-btn {
+    color: $danger;
+    &:hover { @include status-variant($danger, var(--red-bg)); }
+}
+
+// ── Kept: modal styles used by Add-Domain + Enable-SSL forms ─
+.ssl-info-box {
+    @include flex-start();
+    gap: $space-4;
+    padding: $space-5;
+    background: $success-bg;
+    border: 1px solid $success-border;
+    border-radius: $radius-card;
+    margin-bottom: $space-5;
+    color: $success;
+
+    h4 {
+        font-size: $text-base;
+        font-weight: $font-weight-semibold;
+        margin-bottom: $space-1;
+    }
+
+    p {
+        font-size: $text-xs;
+        color: $text-secondary;
+
+        strong { color: $text-primary; }
+    }
+}
+
+// ── Relocated from the retired DNS Zones / Dynamic DNS pages ─────────────────
+// Colored DNS record-type chip — used by the drawer's record table and the
+// Connections → DNS activity feed (DnsActivity.jsx), so it stays global.
+.dns-rtype {
+    display: inline-flex;
+    align-items: center;
+    padding: $space-hair $space-2;
+    border-radius: $radius-control;
+    font-family: var(--mono);
+    font-size: $text-xs;
+    font-weight: $font-weight-semibold;
+    background: var(--surface-3);
+    color: var(--text-dim);
+
+    &--a, &--aaaa, &--ns { @include status-variant(var(--accent-bright), var(--accent-bg)); }
+    &--cname { @include status-variant(var(--cyan), var(--cyan-bg)); }
+    &--mx { @include status-variant(var(--amber), var(--amber-bg)); }
+    &--txt, &--spf { @include status-variant(var(--green), var(--green-bg)); }
+    &--soa, &--srv, &--caa { @include status-variant(var(--violet), var(--violet-bg)); }
+}
+
+// One-time Dynamic DNS token callout (DdnsTokenCallout.jsx, shown in the drawer).
+.ddns-token-callout {
+    margin-top: $spacing-lg;
+    background: var(--amber-bg);
+    border: 1px solid var(--amber);
+    border-radius: var(--radius);
+    padding: $spacing-md $spacing-lg;
+
+    &__head {
+        display: flex;
+        align-items: center;
+        gap: $spacing-sm;
+        font-size: $text-sm;
+        color: var(--text);
+
+        svg { color: var(--amber); flex-shrink: 0; }
+    }
+
+    &__close {
+        margin-left: auto;
+        background: none;
+        border: none;
+        color: var(--text-dim);
+        font-size: $text-lg;
+        line-height: 1;
+        cursor: pointer;
+
+        &:hover { color: var(--text); }
+    }
+
+    &__row {
+        display: flex;
+        align-items: center;
+        gap: $spacing-sm;
+        margin-top: $spacing-md;
+    }
+
+    &__label {
+        flex-shrink: 0;
+        width: 84px;
+        font-size: $text-xs;
+        color: var(--text-faint);
+    }
+
+    &__value {
+        flex: 1;
+        min-width: 0;
+        background: var(--surface);
+        border: 1px solid var(--border-soft);
+        border-radius: $radius-badge;
+        padding: $spacing-xs $spacing-sm;
+        font-family: var(--mono);
+        font-size: $text-xs;
+        color: var(--text);
+        word-break: break-all;
+    }
+}

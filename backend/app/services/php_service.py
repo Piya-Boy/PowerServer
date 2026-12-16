@@ -1,10 +1,11 @@
 import os
-import subprocess
 import re
 from typing import Dict, List, Optional
 from pathlib import Path
 
-from app.utils.system import PackageManager, ServiceControl, run_privileged
+from app.utils.system import (PackageManager, ServiceControl, is_command_available,
+                             run_checked,
+                             run_privileged, write_privileged_file)
 
 
 class PHPService:
@@ -70,14 +71,10 @@ env[TEMP] = /tmp
             if os.path.exists(php_bin):
                 # Get detailed version
                 try:
-                    result = subprocess.run(
-                        [php_bin, '-v'],
-                        capture_output=True,
-                        text=True,
-                        timeout=10
-                    )
-                    full_version = result.stdout.split('\n')[0] if result.returncode == 0 else version
-                except:
+                    result = run_checked([php_bin, '-v'], timeout=10)
+                    full_version = (result['output'].split('\n')[0]
+                                    if result['success'] else version)
+                except Exception:
                     full_version = version
 
                 # Check if FPM is installed
@@ -88,7 +85,7 @@ env[TEMP] = /tmp
                 if fpm_installed:
                     try:
                         fpm_running = ServiceControl.is_active(f'php{version}-fpm')
-                    except:
+                    except Exception:
                         pass
 
                 versions.append({
@@ -106,17 +103,12 @@ env[TEMP] = /tmp
     def get_default_version(cls) -> Optional[str]:
         """Get the default PHP version."""
         try:
-            result = subprocess.run(
-                ['php', '-v'],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            if result.returncode == 0:
-                match = re.search(r'PHP (\d+\.\d+)', result.stdout)
+            result = run_checked(['php', '-v'], timeout=10)
+            if result['success']:
+                match = re.search(r'PHP (\d+\.\d+)', result['output'])
                 if match:
                     return match.group(1)
-        except:
+        except Exception:
             pass
         return None
 
@@ -150,13 +142,17 @@ env[TEMP] = /tmp
             return {'success': False, 'error': f'Unsupported PHP version: {version}'}
 
         try:
-            # Add PHP repository if needed
-            run_privileged(
-                ['add-apt-repository', '-y', 'ppa:ondrej/php'],
-                timeout=120,
-            )
+            # Add PHP repository if needed (Ubuntu/Debian only)
+            if is_command_available('add-apt-repository'):
+                run_privileged(
+                    ['add-apt-repository', '-y', 'ppa:ondrej/php'],
+                    timeout=120,
+                )
 
-            run_privileged(['apt-get', 'update'], timeout=120)
+            # Update package lists (apt-specific, safe to skip on non-apt)
+            manager = PackageManager.detect()
+            if manager == 'apt':
+                run_privileged(['apt-get', 'update'], timeout=120)
 
             # Install PHP and common extensions
             packages = [
@@ -177,10 +173,7 @@ env[TEMP] = /tmp
                 f'php{version}-bcmath',
             ]
 
-            result = run_privileged(
-                ['apt-get', 'install', '-y'] + packages,
-                timeout=600,
-            )
+            result = PackageManager.install(packages, timeout=600)
 
             if result.returncode == 0:
                 # Start FPM service
@@ -202,21 +195,16 @@ env[TEMP] = /tmp
             return extensions
 
         try:
-            result = subprocess.run(
-                [php_bin, '-m'],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
+            result = run_checked([php_bin, '-m'], timeout=10)
 
-            if result.returncode == 0:
-                for ext in result.stdout.strip().split('\n'):
+            if result['success']:
+                for ext in result['output'].strip().split('\n'):
                     if ext and not ext.startswith('['):
                         extensions.append({
                             'name': ext,
                             'enabled': True
                         })
-        except:
+        except Exception:
             pass
 
         return extensions
@@ -227,10 +215,7 @@ env[TEMP] = /tmp
         package = f'php{version}-{extension}'
 
         try:
-            result = run_privileged(
-                ['apt-get', 'install', '-y', package],
-                timeout=120,
-            )
+            result = PackageManager.install(package, timeout=120)
 
             if result.returncode == 0:
                 # Restart FPM to load extension
@@ -244,7 +229,9 @@ env[TEMP] = /tmp
     def get_pools(cls, version: str) -> List[Dict]:
         """Get FPM pools for a PHP version."""
         pools = []
-        pool_dir = cls.PHP_FPM_CONF_DIR.format(version=version)
+        pool_dir, error = cls._pool_dir(version)
+        if error:
+            return pools
 
         if not os.path.exists(pool_dir):
             return pools
@@ -255,6 +242,14 @@ env[TEMP] = /tmp
                     pool_name = filename[:-5]  # Remove .conf
                     filepath = os.path.join(pool_dir, filename)
                     config = cls._parse_pool_config(filepath)
+                    if config is None:
+                        # Unreadable file: report the honest unknown, not
+                        # fabricated www-data/dynamic defaults.
+                        pools.append({'name': pool_name, 'file': filepath,
+                                      'user': None, 'listen': None,
+                                      'pm': None, 'max_children': None,
+                                      'unreadable': True})
+                        continue
                     pools.append({
                         'name': pool_name,
                         'file': filepath,
@@ -263,14 +258,36 @@ env[TEMP] = /tmp
                         'pm': config.get('pm', 'dynamic'),
                         'max_children': config.get('pm.max_children', '5')
                     })
-        except Exception as e:
+        except Exception:
             pass
 
         return pools
 
+    # Version/pool-name guards: both land in a filesystem path handed to
+    # privileged write/rm, so they must never carry separators or dot-dot.
+    _VERSION_RE = re.compile(r'^\d+\.\d+$')
+    _POOL_NAME_RE = re.compile(r'^[A-Za-z0-9_][A-Za-z0-9_.-]*$')
+
     @classmethod
-    def _parse_pool_config(cls, filepath: str) -> Dict:
-        """Parse a pool configuration file."""
+    def _pool_dir(cls, version):
+        """(pool_dir, None) for a well-formed version, else (None, error)."""
+        if not cls._VERSION_RE.match(str(version or '')):
+            return None, f'invalid PHP version: {version!r}'
+        return cls.PHP_FPM_CONF_DIR.format(version=version), None
+
+    @classmethod
+    def _pool_file(cls, version, pool_name):
+        """(pool_file, None) for well-formed inputs, else (None, error)."""
+        pool_dir, error = cls._pool_dir(version)
+        if error:
+            return None, error
+        if not cls._POOL_NAME_RE.match(str(pool_name or '')):
+            return None, f'invalid pool name: {pool_name!r}'
+        return os.path.join(pool_dir, f'{pool_name}.conf'), None
+
+    @classmethod
+    def _parse_pool_config(cls, filepath: str) -> Optional[Dict]:
+        """Parse a pool configuration file; None when it cannot be read."""
         config = {}
         try:
             with open(filepath, 'r') as f:
@@ -279,15 +296,16 @@ env[TEMP] = /tmp
                     if line and not line.startswith(';') and '=' in line:
                         key, value = line.split('=', 1)
                         config[key.strip()] = value.strip()
-        except:
-            pass
+        except Exception:
+            return None
         return config
 
     @classmethod
     def create_pool(cls, version: str, pool_name: str, config: Dict = None) -> Dict:
         """Create a new FPM pool."""
-        pool_dir = cls.PHP_FPM_CONF_DIR.format(version=version)
-        pool_file = os.path.join(pool_dir, f'{pool_name}.conf')
+        pool_file, error = cls._pool_file(version, pool_name)
+        if error:
+            return {'success': False, 'error': error}
 
         if os.path.exists(pool_file):
             return {'success': False, 'error': f'Pool {pool_name} already exists'}
@@ -323,22 +341,22 @@ env[TEMP] = /tmp
             run_privileged(['mkdir', '-p', '/var/log/php'])
 
             # Write pool config
-            process = run_privileged(['tee', pool_file], input=pool_content)
+            written = write_privileged_file(pool_file, pool_content)
+            if not written['success']:
+                return {'success': False, 'error': written['error']}
 
-            if process.returncode == 0:
-                # Restart FPM
-                cls.restart_fpm(version)
-                return {'success': True, 'message': f'Pool {pool_name} created', 'file': pool_file}
-
-            return {'success': False, 'error': process.stderr}
+            # Restart FPM
+            cls.restart_fpm(version)
+            return {'success': True, 'message': f'Pool {pool_name} created', 'file': pool_file}
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
     @classmethod
     def delete_pool(cls, version: str, pool_name: str) -> Dict:
         """Delete an FPM pool."""
-        pool_dir = cls.PHP_FPM_CONF_DIR.format(version=version)
-        pool_file = os.path.join(pool_dir, f'{pool_name}.conf')
+        pool_file, error = cls._pool_file(version, pool_name)
+        if error:
+            return {'success': False, 'error': error}
 
         if not os.path.exists(pool_file):
             return {'success': False, 'error': f'Pool {pool_name} not found'}
@@ -365,11 +383,8 @@ env[TEMP] = /tmp
 
         try:
             result = ServiceControl.restart(service, timeout=30)
-
-            return {
-                'success': result.returncode == 0,
-                'message': f'{service} restarted' if result.returncode == 0 else result.stderr
-            }
+            return ServiceControl.result_dict(result, f'{service} restarted',
+                                              error_key='message')
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
@@ -380,11 +395,8 @@ env[TEMP] = /tmp
 
         try:
             result = ServiceControl.reload(service, timeout=30)
-
-            return {
-                'success': result.returncode == 0,
-                'message': f'{service} reloaded' if result.returncode == 0 else result.stderr
-            }
+            return ServiceControl.result_dict(result, f'{service} reloaded',
+                                              error_key='message')
         except Exception as e:
             return {'success': False, 'error': str(e)}
 
@@ -394,14 +406,9 @@ env[TEMP] = /tmp
         service = cls.PHP_FPM_SERVICE.format(version=version)
 
         try:
-            result = subprocess.run(
-                ['systemctl', 'status', service],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
+            result = run_checked(['systemctl', 'status', service], timeout=10)
 
-            is_running = 'active (running)' in result.stdout
+            is_running = 'active (running)' in result['output']
 
             return {
                 'version': version,
@@ -421,19 +428,14 @@ env[TEMP] = /tmp
             return {'error': f'PHP {version} not found'}
 
         try:
-            result = subprocess.run(
-                [php_bin, '-i'],
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
+            result = run_checked([php_bin, '-i'], timeout=30)
 
-            if result.returncode != 0:
-                return {'error': result.stderr}
+            if not result['success']:
+                return {'error': result['error']}
 
             # Parse key configuration values
             info = {}
-            for line in result.stdout.split('\n'):
+            for line in result['output'].split('\n'):
                 if '=>' in line:
                     parts = line.split('=>')
                     if len(parts) >= 2:

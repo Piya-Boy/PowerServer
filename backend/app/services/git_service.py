@@ -9,6 +9,15 @@ from typing import Dict, List, Optional
 from pathlib import Path
 
 from app import paths
+from app.utils.config_store import load_json_config, save_json_config
+from app.utils.system import run_checked
+from app.utils.git_security import (
+    git_argv,
+    git_env,
+    validate_clone_path,
+    validate_ref_name,
+    validate_repo_url,
+)
 
 
 class GitService:
@@ -21,33 +30,19 @@ class GitService:
     @classmethod
     def get_config(cls) -> Dict:
         """Get deployment configuration."""
-        if os.path.exists(cls.DEPLOY_CONFIG):
-            try:
-                with open(cls.DEPLOY_CONFIG, 'r') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
-        return {
+        return load_json_config(cls.DEPLOY_CONFIG, {
             'apps': {},  # app_id -> deployment config
             'webhook_secret': cls._generate_secret()
-        }
+        })
 
     @classmethod
     def save_config(cls, config: Dict) -> Dict:
         """Save deployment configuration."""
-        try:
-            os.makedirs(cls.CONFIG_DIR, exist_ok=True)
-            with open(cls.DEPLOY_CONFIG, 'w') as f:
-                json.dump(config, f, indent=2)
-            return {'success': True, 'message': 'Configuration saved'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
+        return save_json_config(cls.DEPLOY_CONFIG, config)
 
     @staticmethod
     def _generate_secret() -> str:
         """Generate a random webhook secret."""
-        import secrets
         return secrets.token_hex(32)
 
     @classmethod
@@ -62,10 +57,18 @@ class GitService:
                             auto_deploy: bool = True,
                             pre_deploy_script: str = None,
                             post_deploy_script: str = None) -> Dict:
-        """Configure Git deployment for an application."""
+        """Configure Git deployment for an application.
+
+        Saving an app that is already configured (e.g. toggling auto-deploy)
+        keeps its webhook token and deploy history: a new token would silently
+        break every webhook URL already registered with the Git provider.
+        Disconnecting removes the config, so reconnecting gets a fresh token.
+        """
         config = cls.get_config()
+        existing = config.get('apps', {}).get(str(app_id)) or {}
 
         app_config = {
+            **existing,
             'app_id': app_id,
             'app_path': app_path,
             'repo_url': repo_url,
@@ -73,10 +76,10 @@ class GitService:
             'auto_deploy': auto_deploy,
             'pre_deploy_script': pre_deploy_script,
             'post_deploy_script': post_deploy_script,
-            'webhook_token': cls._generate_secret()[:16],
-            'created_at': datetime.now().isoformat(),
-            'last_deploy': None,
-            'deploy_count': 0
+            'webhook_token': existing.get('webhook_token') or cls._generate_secret()[:16],
+            'created_at': existing.get('created_at') or datetime.now().isoformat(),
+            'last_deploy': existing.get('last_deploy'),
+            'deploy_count': existing.get('deploy_count', 0),
         }
 
         config.setdefault('apps', {})[str(app_id)] = app_config
@@ -101,24 +104,53 @@ class GitService:
         del config['apps'][str(app_id)]
         return cls.save_config(config)
 
+    @staticmethod
+    def _git_out(app_path, *args, timeout=None):
+        """stdout of a read-only ``git -C <app_path> <args>``, or ``None``.
+
+        ``None`` means the command did not succeed — not "empty output".
+        ``get_commit_info`` alone had five copies of
+        ``subprocess.run(...); x = result.stdout.strip() if result.returncode
+        == 0 else None``, which is this function written out by hand each time.
+        """
+        result = run_checked(['git', '-C', app_path, *args], timeout=timeout)
+        return result['output'].strip() if result['success'] else None
+
     @classmethod
     def clone_repository(cls, app_path: str, repo_url: str, branch: str = 'main') -> Dict:
         """Clone a Git repository."""
+        # GHSA-8vx6-432p-h62q: repo_url and app_path are user-controlled on
+        # several routes. Validate both and terminate options with '--' — the
+        # terminator is load-bearing: protocol pinning alone does not stop
+        # option injection such as app_path='--upload-pack=<cmd>'.
+        url_error = validate_repo_url(repo_url)
+        if url_error:
+            return {'success': False, 'error': url_error}
+        path_error = validate_clone_path(app_path)
+        if path_error:
+            return {'success': False, 'error': path_error}
+        ref_error = validate_ref_name(branch, 'branch')
+        if ref_error:
+            return {'success': False, 'error': ref_error}
+
         try:
             # Remove existing directory if exists
             if os.path.exists(app_path):
                 return {'success': False, 'error': 'Directory already exists'}
 
-            cmd = ['git', 'clone', '--branch', branch, '--single-branch', repo_url, app_path]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+            cmd = git_argv('clone')
+            if branch:
+                cmd.extend(['--branch', branch, '--single-branch'])
+            cmd.extend(['--', repo_url, app_path])
+            result = run_checked(cmd, timeout=300, env=git_env())
 
-            if result.returncode == 0:
+            if result['success']:
                 return {
                     'success': True,
                     'message': f'Repository cloned to {app_path}',
                     'path': app_path
                 }
-            return {'success': False, 'error': result.stderr}
+            return {'success': False, 'error': result['error']}
 
         except subprocess.TimeoutExpired:
             return {'success': False, 'error': 'Clone operation timed out'}
@@ -131,22 +163,29 @@ class GitService:
         if not os.path.exists(os.path.join(app_path, '.git')):
             return {'success': False, 'error': 'Not a Git repository'}
 
-        try:
-            # Fetch first
-            fetch_cmd = ['git', '-C', app_path, 'fetch', '--all']
-            subprocess.run(fetch_cmd, capture_output=True, text=True, timeout=60)
+        ref_error = validate_ref_name(branch, 'branch')
+        if ref_error:
+            return {'success': False, 'error': ref_error}
 
+        try:
             # Get current branch if not specified
             if not branch:
-                branch_cmd = ['git', '-C', app_path, 'rev-parse', '--abbrev-ref', 'HEAD']
-                result = subprocess.run(branch_cmd, capture_output=True, text=True)
-                branch = result.stdout.strip() if result.returncode == 0 else 'main'
+                branch = cls._git_out(app_path, 'rev-parse', '--abbrev-ref', 'HEAD') or 'main'
+
+            # Fetch that branch by explicit refspec: imports clone with
+            # --single-branch, so `fetch --all` never brought in a branch the
+            # app was switched to later, and the reset below failed.
+            fetch_cmd = git_argv('-C', app_path, 'fetch', 'origin',
+                                 f'+refs/heads/{branch}:refs/remotes/origin/{branch}')
+            fetched = run_checked(fetch_cmd, timeout=60, env=git_env())
+            if not fetched['success']:
+                return {'success': False, 'error': fetched['error'] or f'Could not fetch {branch}'}
 
             # Reset to remote branch (force pull)
-            reset_cmd = ['git', '-C', app_path, 'reset', '--hard', f'origin/{branch}']
-            result = subprocess.run(reset_cmd, capture_output=True, text=True, timeout=60)
+            reset_cmd = git_argv('-C', app_path, 'reset', '--hard', f'origin/{branch}')
+            result = run_checked(reset_cmd, timeout=60, env=git_env())
 
-            if result.returncode == 0:
+            if result['success']:
                 # Get new commit info
                 commit_info = cls.get_commit_info(app_path)
                 return {
@@ -154,7 +193,7 @@ class GitService:
                     'message': 'Changes pulled successfully',
                     'commit': commit_info
                 }
-            return {'success': False, 'error': result.stderr}
+            return {'success': False, 'error': result['error']}
 
         except subprocess.TimeoutExpired:
             return {'success': False, 'error': 'Pull operation timed out'}
@@ -168,30 +207,11 @@ class GitService:
             return None
 
         try:
-            # Get commit hash
-            cmd = ['git', '-C', app_path, 'rev-parse', 'HEAD']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            commit_hash = result.stdout.strip() if result.returncode == 0 else None
-
-            # Get commit message
-            cmd = ['git', '-C', app_path, 'log', '-1', '--pretty=%B']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            commit_message = result.stdout.strip() if result.returncode == 0 else None
-
-            # Get author
-            cmd = ['git', '-C', app_path, 'log', '-1', '--pretty=%an <%ae>']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            author = result.stdout.strip() if result.returncode == 0 else None
-
-            # Get timestamp
-            cmd = ['git', '-C', app_path, 'log', '-1', '--pretty=%ci']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            timestamp = result.stdout.strip() if result.returncode == 0 else None
-
-            # Get branch
-            cmd = ['git', '-C', app_path, 'rev-parse', '--abbrev-ref', 'HEAD']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            branch = result.stdout.strip() if result.returncode == 0 else None
+            commit_hash = cls._git_out(app_path, 'rev-parse', 'HEAD')
+            commit_message = cls._git_out(app_path, 'log', '-1', '--pretty=%B')
+            author = cls._git_out(app_path, 'log', '-1', '--pretty=%an <%ae>')
+            timestamp = cls._git_out(app_path, 'log', '-1', '--pretty=%ci')
+            branch = cls._git_out(app_path, 'rev-parse', '--abbrev-ref', 'HEAD')
 
             return {
                 'hash': commit_hash,
@@ -206,11 +226,30 @@ class GitService:
             return None
 
     @classmethod
-    def deploy(cls, app_id: int, force: bool = False) -> Dict:
+    def deploy(cls, app_id: int, force: bool = False, trigger: str = 'manual') -> Dict:
         """Deploy an application from Git."""
         app_config = cls.get_app_config(app_id)
         if not app_config:
             return {'success': False, 'error': 'Deployment not configured'}
+
+        # A Docker app's code only reaches users once its containers are
+        # rebuilt, so it deploys through the same job as "Deploy latest"
+        # (which pulls the configured branch itself). Pulling alone — what a
+        # push webhook used to do — left the old containers serving.
+        from app.models.application import Application
+        app = Application.query_active().filter_by(id=app_id).first()
+        if app and app.app_type == 'docker':
+            # Pull now as well: a webhook re-reads serverkit.yaml right after
+            # this returns and must see the new commit. The job's own pull is
+            # then a no-op.
+            pulled = cls.pull_changes(app_config['app_path'], app_config.get('branch', 'main'))
+            if not pulled['success']:
+                return {'success': False, 'error': f"Pull failed: {pulled['error']}"}
+            from app.services.deployment_job_service import DeploymentJobService
+            queued = DeploymentJobService.enqueue_app_deploy(app, trigger=trigger)
+            if not queued.get('success'):
+                return {'success': False, 'error': queued.get('error') or 'Failed to queue deployment'}
+            return {'success': True, 'message': 'Deployment queued', 'deploy_job_id': queued.get('job_id')}
 
         app_path = app_config['app_path']
         branch = app_config.get('branch', 'main')
@@ -285,19 +324,12 @@ class GitService:
     def _run_script(cls, script: str, working_dir: str) -> Dict:
         """Run a deployment script."""
         try:
-            result = subprocess.run(
-                script,
-                shell=True,
-                cwd=working_dir,
-                capture_output=True,
-                text=True,
-                timeout=300
-            )
+            result = run_checked(['bash', '-c', script], cwd=working_dir, timeout=300)
 
             return {
-                'success': result.returncode == 0,
-                'output': result.stdout,
-                'error': result.stderr if result.returncode != 0 else None
+                'success': result['success'],
+                'output': result['output'],
+                'error': result['error'],
             }
 
         except subprocess.TimeoutExpired:
@@ -317,8 +349,11 @@ class GitService:
         if not app_config:
             return False
 
-        # Simple token verification
-        if token != app_config.get('webhook_token'):
+        # Constant-time, and never a match when either side is missing —
+        # `None != None` let a tokenless request through for a tokenless app.
+        expected = app_config.get('webhook_token')
+        if not (isinstance(token, str) and isinstance(expected, str) and token and expected
+                and hmac.compare_digest(token.encode(), expected.encode())):
             return False
 
         # If signature provided, verify based on provider
@@ -350,18 +385,18 @@ class GitService:
 
         try:
             # Fetch latest from remote
-            fetch_cmd = ['git', '-C', app_path, 'fetch', '--all', '--prune']
-            subprocess.run(fetch_cmd, capture_output=True, text=True, timeout=60)
+            run_checked(['git', '-C', app_path, 'fetch', '--all', '--prune'], timeout=60)
 
             # Get remote branches
-            cmd = ['git', '-C', app_path, 'branch', '-r', '--format=%(refname:short)']
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            result = run_checked(
+                ['git', '-C', app_path, 'branch', '-r', '--format=%(refname:short)'],
+                timeout=30)
 
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr}
+            if not result['success']:
+                return {'success': False, 'error': result['error']}
 
             branches = []
-            for line in result.stdout.strip().split('\n'):
+            for line in result['output'].strip().split('\n'):
                 branch = line.strip()
                 if branch and not branch.endswith('/HEAD'):
                     # Remove origin/ prefix
@@ -369,10 +404,7 @@ class GitService:
                         branch = branch[7:]
                     branches.append(branch)
 
-            # Get current branch
-            cmd = ['git', '-C', app_path, 'rev-parse', '--abbrev-ref', 'HEAD']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            current_branch = result.stdout.strip() if result.returncode == 0 else None
+            current_branch = cls._git_out(app_path, 'rev-parse', '--abbrev-ref', 'HEAD')
 
             return {
                 'success': True,
@@ -388,15 +420,22 @@ class GitService:
     @classmethod
     def get_remote_branches_from_url(cls, repo_url: str) -> Dict:
         """Get list of branches from a remote repository URL without cloning."""
-        try:
-            cmd = ['git', 'ls-remote', '--heads', repo_url]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+        # GHSA-8vx6-432p-h62q: reachable by any authenticated role via
+        # POST /deploy/branches. Validate the URL (blocks ext::/file:// and
+        # option injection) and pin protocols regardless of host git version.
+        url_error = validate_repo_url(repo_url)
+        if url_error:
+            return {'success': False, 'error': url_error}
 
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr or 'Failed to fetch branches'}
+        try:
+            cmd = git_argv('ls-remote', '--heads', '--', repo_url)
+            result = run_checked(cmd, timeout=30, env=git_env())
+
+            if not result['success']:
+                return {'success': False, 'error': result['error']}
 
             branches = []
-            for line in result.stdout.strip().split('\n'):
+            for line in result['output'].strip().split('\n'):
                 if line:
                     # Format: <hash>\trefs/heads/<branch>
                     parts = line.split('\t')
@@ -419,7 +458,7 @@ class GitService:
         """Handle incoming webhook."""
         app_config = cls.get_app_config(app_id)
         if not app_config:
-            return {'success': False, 'error': 'App not configured'}
+            return {'success': False, 'error': 'This service has no Git deployment set up'}
 
         if not app_config.get('auto_deploy', True):
             return {'success': False, 'error': 'Auto-deploy disabled'}
@@ -434,8 +473,37 @@ class GitService:
                 'message': f'Ignoring push to {ref}, configured branch is {branch}'
             }
 
+        # Emit a panel event so Automations (tramo) workflows can trigger on a
+        # git push through the events bridge (ported from the
+        # retired Workflow Builder's 'git_push').
+        try:
+            from app.services.event_service import EventService
+            EventService.emit('git.push', {
+                'event': 'git.push',
+                'app_id': app_id,
+                'branch': branch,
+                'ref': ref,
+            })
+        except Exception:
+            pass
+
         # Trigger deployment
-        return cls.deploy(app_id)
+        result = cls.deploy(app_id, trigger='webhook')
+
+        # Push-to-reconfigure: re-read serverkit.yaml at the new commit and
+        # reconcile. Best-effort — never affects the deploy result.
+        try:
+            from app.services.manifest_sync_service import ManifestSyncService
+            commit = (payload.get('after')
+                      or (payload.get('head_commit') or {}).get('id'))
+            manifest_sync = ManifestSyncService.resync_for_app(app_id, commit=commit,
+                                                               trigger='webhook')
+            if isinstance(result, dict):
+                result['manifest_sync'] = manifest_sync
+        except Exception:
+            pass
+
+        return result
 
     @classmethod
     def _log_deployment(cls, deploy_log: Dict) -> None:
@@ -465,6 +533,11 @@ class GitService:
                 try:
                     entry = json.loads(line.strip())
                     if app_id is None or entry.get('app_id') == app_id:
+                        # The log keeps the server's local time with no offset,
+                        # which a browser would read as its own.
+                        if entry.get('started_at'):
+                            entry['timestamp'] = datetime.fromisoformat(
+                                entry['started_at']).astimezone().isoformat()
                         history.append(entry)
                         if len(history) >= limit:
                             break
@@ -484,20 +557,17 @@ class GitService:
 
         try:
             # Status
-            cmd = ['git', '-C', app_path, 'status', '--porcelain']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            changes = result.stdout.strip().split('\n') if result.stdout.strip() else []
+            porcelain = cls._git_out(app_path, 'status', '--porcelain') or ''
+            changes = porcelain.split('\n') if porcelain else []
 
             # Remote URL
-            cmd = ['git', '-C', app_path, 'remote', 'get-url', 'origin']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            remote_url = result.stdout.strip() if result.returncode == 0 else None
+            remote_url = cls._git_out(app_path, 'remote', 'get-url', 'origin')
 
             # Behind/ahead of remote
-            cmd = ['git', '-C', app_path, 'rev-list', '--left-right', '--count', 'HEAD...@{u}']
-            result = subprocess.run(cmd, capture_output=True, text=True)
-            if result.returncode == 0:
-                parts = result.stdout.strip().split()
+            counts = cls._git_out(app_path, 'rev-list', '--left-right', '--count',
+                                  'HEAD...@{u}')
+            if counts is not None:
+                parts = counts.split()
                 ahead = int(parts[0]) if len(parts) > 0 else 0
                 behind = int(parts[1]) if len(parts) > 1 else 0
             else:
@@ -578,265 +648,12 @@ class GitService:
 
         return logs
 
-    # ========================================
-    # GITEA SERVER MANAGEMENT
-    # ========================================
-
-    GITEA_APP_NAME = 'serverkit-gitea'
-    GITEA_CONFIG_FILE = os.path.join(CONFIG_DIR, 'gitea.json')
-
-    @classmethod
-    def get_gitea_status(cls) -> Dict:
-        """Check if Gitea is installed and running."""
-        from app.models import Application
-
-        app = Application.query.filter_by(name=cls.GITEA_APP_NAME).first()
-
-        if not app:
-            return {
-                'installed': False,
-                'running': False,
-                'http_port': None,
-                'ssh_port': None,
-                'url': None,
-                'url_path': None
-            }
-
-        # Check container status
-        running = cls._is_gitea_running()
-
-        # Load config for ports
-        config = cls._load_gitea_config()
-
-        return {
-            'installed': True,
-            'running': running,
-            'http_port': app.port or config.get('http_port'),
-            'ssh_port': config.get('ssh_port'),
-            'url_path': '/gitea',  # Slug-based URL path
-            'url': f"http://localhost:{app.port}" if app.port else None,  # Legacy port-based URL
-            'app_id': app.id,
-            'version': config.get('version', '1.21')
-        }
-
-    @classmethod
-    def _is_gitea_running(cls) -> bool:
-        """Check if Gitea container is running."""
-        try:
-            result = subprocess.run(
-                ['docker', 'ps', '--filter', f'name={cls.GITEA_APP_NAME}', '--format', '{{.Names}}'],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            return cls.GITEA_APP_NAME in result.stdout
-        except Exception:
-            return False
-
-    @classmethod
-    def _load_gitea_config(cls) -> Dict:
-        """Load Gitea configuration."""
-        if os.path.exists(cls.GITEA_CONFIG_FILE):
-            try:
-                with open(cls.GITEA_CONFIG_FILE, 'r') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-        return {}
-
-    @classmethod
-    def _save_gitea_config(cls, config: Dict) -> bool:
-        """Save Gitea configuration."""
-        try:
-            os.makedirs(cls.CONFIG_DIR, exist_ok=True)
-            with open(cls.GITEA_CONFIG_FILE, 'w') as f:
-                json.dump(config, f, indent=2)
-            return True
-        except Exception:
-            return False
-
-    @classmethod
-    def get_gitea_resource_requirements(cls) -> Dict:
-        """Get resource requirements for Gitea installation."""
-        return {
-            'memory_min': '512MB',
-            'memory_recommended': '1GB',
-            'storage_min': '5GB',
-            'storage_recommended': '20GB',
-            'components': [
-                {'name': 'Gitea', 'memory': '~300MB', 'storage': '~100MB + repos'},
-                {'name': 'PostgreSQL', 'memory': '~200MB', 'storage': '~1GB'}
-            ],
-            'warning': 'Installation will spin up a PostgreSQL database container'
-        }
-
-    @classmethod
-    def install_gitea(cls, admin_user: str = 'admin',
-                      admin_email: str = None,
-                      admin_password: str = None) -> Dict:
-        """Install Gitea as integrated ServerKit service."""
-        from app.services.template_service import TemplateService
-        from app.services.nginx_service import NginxService
-
-        # Check if already installed
-        status = cls.get_gitea_status()
-        if status['installed']:
-            return {'success': False, 'error': 'Gitea is already installed'}
-
-        # Generate secure password if not provided
-        generated_password = False
-        if not admin_password:
-            admin_password = secrets.token_urlsafe(16)
-            generated_password = True
-
-        try:
-            # Install using template service
-            result = TemplateService.install_template(
-                template_id='gitea',
-                app_name=cls.GITEA_APP_NAME,
-                user_variables={},
-                user_id=1  # System user
-            )
-
-            if not result.get('success'):
-                return result
-
-            # Get the variables that were generated
-            variables = result.get('variables', {})
-            http_port = variables.get('HTTP_PORT')
-            ssh_port = variables.get('SSH_PORT')
-
-            # Create nginx config for /gitea path
-            nginx_result = NginxService.create_gitea_config(int(http_port))
-            if not nginx_result.get('success'):
-                # Log warning but don't fail - Gitea still works via port
-                print(f"Warning: Failed to create Gitea nginx config: {nginx_result.get('error')}")
-
-            # Save config with admin credentials and ports
-            config = {
-                'admin_user': admin_user,
-                'admin_email': admin_email,
-                'http_port': http_port,
-                'ssh_port': ssh_port,
-                'db_password': variables.get('DB_PASSWORD'),
-                'installed_at': datetime.now().isoformat(),
-                'version': '1.21',
-                'url_path': '/gitea'
-            }
-            cls._save_gitea_config(config)
-
-            response = {
-                'success': True,
-                'message': 'Gitea installed successfully',
-                'http_port': http_port,
-                'ssh_port': ssh_port,
-                'url_path': '/gitea',
-                'admin_user': admin_user
-            }
-
-            # Only include password in response if it was generated
-            if generated_password:
-                response['admin_password'] = admin_password
-                response['warning'] = 'Save these credentials - password shown only once!'
-
-            return response
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def uninstall_gitea(cls, remove_data: bool = False) -> Dict:
-        """Uninstall Gitea."""
-        from app import db
-        from app.models import Application
-        from app.services.docker_service import DockerService
-        from app.services.nginx_service import NginxService
-
-        app = Application.query.filter_by(name=cls.GITEA_APP_NAME).first()
-        if not app:
-            return {'success': False, 'error': 'Gitea is not installed'}
-
-        try:
-            # Remove nginx config
-            NginxService.remove_gitea_config()
-
-            # Stop and remove containers
-            if app.root_path and os.path.exists(app.root_path):
-                DockerService.compose_down(app.root_path, remove_volumes=remove_data)
-
-                if remove_data:
-                    import shutil
-                    shutil.rmtree(app.root_path, ignore_errors=True)
-
-            # Remove from database
-            db.session.delete(app)
-            db.session.commit()
-
-            # Remove config
-            if os.path.exists(cls.GITEA_CONFIG_FILE):
-                os.remove(cls.GITEA_CONFIG_FILE)
-
-            return {
-                'success': True,
-                'message': 'Gitea uninstalled successfully',
-                'data_removed': remove_data
-            }
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def start_gitea(cls) -> Dict:
-        """Start Gitea containers."""
-        from app import db
-        from app.models import Application
-        from app.services.docker_service import DockerService
-
-        app = Application.query.filter_by(name=cls.GITEA_APP_NAME).first()
-        if not app:
-            return {'success': False, 'error': 'Gitea is not installed'}
-
-        if not app.root_path or not os.path.exists(app.root_path):
-            return {'success': False, 'error': 'Gitea installation path not found'}
-
-        try:
-            result = DockerService.compose_up(app.root_path, detach=True)
-            if result.get('success'):
-                app.status = 'running'
-                db.session.commit()
-                return {'success': True, 'message': 'Gitea started'}
-            return result
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def stop_gitea(cls) -> Dict:
-        """Stop Gitea containers."""
-        from app import db
-        from app.models import Application
-        from app.services.docker_service import DockerService
-
-        app = Application.query.filter_by(name=cls.GITEA_APP_NAME).first()
-        if not app:
-            return {'success': False, 'error': 'Gitea is not installed'}
-
-        if not app.root_path or not os.path.exists(app.root_path):
-            return {'success': False, 'error': 'Gitea installation path not found'}
-
-        try:
-            result = DockerService.compose_stop(app.root_path)
-            if result.get('success'):
-                app.status = 'stopped'
-                db.session.commit()
-                return {'success': True, 'message': 'Gitea stopped'}
-            return result
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def restart_gitea(cls) -> Dict:
-        """Restart Gitea containers."""
-        stop_result = cls.stop_gitea()
-        if not stop_result.get('success'):
-            return stop_result
-        return cls.start_gitea()
+    # ------------------------------------------------------------------
+    # The Gitea self-host half (install/lifecycle/config + repo browsing
+    # via GiteaAPIService) moved to the serverkit-git extension.
+    # Everything above IS the deploy pipeline and stays core:
+    # apps.py / buildpacks.py / deploy.py / deployment_service.py /
+    # manifest_apply_service.py import it, extension installed or not.
+    # NginxService.create/remove/get_gitea_config remain core helpers the
+    # extension calls (the WP two-speed seam shape).
+    # ------------------------------------------------------------------

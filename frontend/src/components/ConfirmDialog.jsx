@@ -1,99 +1,95 @@
-import React, { useState, useEffect } from 'react';
+import { useState, useEffect, useId } from 'react';
+import { Trans, useTranslation } from 'react-i18next';
 import { AlertTriangle, Info, AlertCircle } from 'lucide-react';
+import {
+  AlertDialog,
+  AlertDialogContent,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogCancel,
+  AlertDialogAction,
+} from '@/components/ui/alert-dialog';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 
-const iconMap = {
-    danger: AlertTriangle,
-    warning: AlertCircle,
-    info: Info
-};
+// Styling lives in styles/components/_ui.scss (.sk-confirm*).
+const iconMap = { danger: AlertTriangle, warning: AlertCircle, info: Info };
 
 export function ConfirmDialog({
-    isOpen,
-    title,
-    message,
-    details,
-    confirmText = 'Confirm',
-    cancelText = 'Cancel',
-    variant = 'danger',
-    requireConfirmation,
-    confirmationPlaceholder,
-    onConfirm,
-    onCancel
+  isOpen,
+  title,
+  message,
+  details,
+  confirmText,
+  cancelText,
+  variant = 'danger',
+  requireConfirmation,
+  confirmationPlaceholder,
+  onConfirm,
+  onCancel,
 }) {
-    const [inputValue, setInputValue] = useState('');
+  const { t } = useTranslation();
+  const fieldId = useId();
+  const [inputValue, setInputValue] = useState('');
 
-    // Reset input when dialog opens/closes
-    useEffect(() => {
-        if (isOpen) {
-            setInputValue('');
-        }
-    }, [isOpen]);
+  useEffect(() => { if (isOpen) setInputValue(''); }, [isOpen]);
 
-    if (!isOpen) return null;
+  const Icon = iconMap[variant] || AlertTriangle;
+  const isConfirmDisabled = requireConfirmation && inputValue !== requireConfirmation;
 
-    const Icon = iconMap[variant] || AlertTriangle;
-    const isConfirmDisabled = requireConfirmation && inputValue !== requireConfirmation;
-
-    function handleConfirm() {
-        if (!isConfirmDisabled) {
-            onConfirm();
-        }
-    }
-
-    function handleKeyDown(e) {
-        if (e.key === 'Enter' && !isConfirmDisabled) {
-            handleConfirm();
-        }
-    }
-
-    return (
-        <div className="modal-overlay" onClick={onCancel}>
-            <div className="modal confirm-dialog" onClick={e => e.stopPropagation()}>
-                <div className="confirm-dialog-content">
-                    <div className={`confirm-dialog-icon confirm-dialog-icon-${variant}`}>
-                        <Icon size={32} />
-                    </div>
-                    <h2 className="confirm-dialog-title">{title}</h2>
-                    <p className="confirm-dialog-message">{message}</p>
-                    {details && (
-                        <div className="confirm-dialog-details">
-                            {details}
-                        </div>
-                    )}
-                    {requireConfirmation && (
-                        <div className="confirm-dialog-input">
-                            <label>
-                                Type <strong>{requireConfirmation}</strong> to confirm:
-                            </label>
-                            <input
-                                type="text"
-                                value={inputValue}
-                                onChange={(e) => setInputValue(e.target.value)}
-                                onKeyDown={handleKeyDown}
-                                placeholder={confirmationPlaceholder || requireConfirmation}
-                                autoFocus
-                            />
-                        </div>
-                    )}
-                </div>
-                <div className="confirm-dialog-actions">
-                    <button
-                        className="btn btn-secondary"
-                        onClick={onCancel}
-                    >
-                        {cancelText}
-                    </button>
-                    <button
-                        className={`btn btn-${variant === 'danger' ? 'danger' : 'primary'}`}
-                        onClick={handleConfirm}
-                        disabled={isConfirmDisabled}
-                    >
-                        {confirmText}
-                    </button>
-                </div>
+  return (
+    <AlertDialog open={isOpen} onOpenChange={(v) => !v && onCancel()}>
+      <AlertDialogContent className="sk-confirm">
+        <AlertDialogHeader>
+          <div className="sk-confirm__head">
+            <div className={`sk-confirm__icon sk-confirm__icon--${variant}`}>
+              <Icon size={24} />
             </div>
-        </div>
-    );
+            <div className="sk-confirm__body">
+              <AlertDialogTitle>{title}</AlertDialogTitle>
+              {message && <AlertDialogDescription>{message}</AlertDialogDescription>}
+              {details && <p className="sk-confirm__details">{details}</p>}
+            </div>
+          </div>
+          {requireConfirmation && (
+            <div className="sk-confirm__confirm-field">
+              <Label htmlFor={`${fieldId}-confirm`}>
+                {/* One key, not a prefix/suffix pair: word order around the
+                    typed value differs by language, and split sentences cannot
+                    be reordered by a translator. */}
+                <Trans
+                  i18nKey="common.confirm.typeToConfirm"
+                  defaults="Type <0>{{value}}</0> to confirm:"
+                  values={{ value: requireConfirmation }}
+                  components={[<strong key="value" className="text-foreground" />]}
+                />
+              </Label>
+              <Input
+                id={`${fieldId}-confirm`}
+                value={inputValue}
+                onChange={(e) => setInputValue(e.target.value)}
+                onKeyDown={(e) => e.key === 'Enter' && !isConfirmDisabled && onConfirm()}
+                placeholder={confirmationPlaceholder || requireConfirmation}
+                autoFocus
+              />
+            </div>
+          )}
+        </AlertDialogHeader>
+        <AlertDialogFooter className="sk-confirm__footer">
+          <AlertDialogCancel onClick={onCancel}>{cancelText ?? t('common.actions.cancel', 'Cancel')}</AlertDialogCancel>
+          <AlertDialogAction
+            onClick={onConfirm}
+            disabled={isConfirmDisabled}
+            variant={variant === 'danger' ? 'destructive' : 'primary'}
+          >
+            {confirmText ?? t('common.actions.confirm', 'Confirm')}
+          </AlertDialogAction>
+        </AlertDialogFooter>
+      </AlertDialogContent>
+    </AlertDialog>
+  );
 }
 
 export default ConfirmDialog;

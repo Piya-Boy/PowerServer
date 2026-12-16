@@ -1,24 +1,17 @@
+import logging
+
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from app.models import User, Application
 from app.services.docker_service import DockerService
+from app.middleware.rbac import admin_required
 from app import db, paths
+from app.error_reporting import unexpected_response
+from app.api._request import json_object
+
+logger = logging.getLogger(__name__)
 
 docker_bp = Blueprint('docker', __name__)
-
-
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
 
 
 # ==================== DOCKER STATUS ====================
@@ -61,9 +54,12 @@ def list_containers():
 
 
 @docker_bp.route('/containers/<container_id>', methods=['GET'])
-@jwt_required()
+@admin_required
 def get_container(container_id):
-    """Get container details."""
+    """Get container details.
+
+    Admin-only (Decision 7): raw inspect output includes the container's env
+    vars — i.e. app secrets — and there is no container→app linkage to gate on."""
     container = DockerService.get_container(container_id)
     if container:
         return jsonify({'container': container}), 200
@@ -71,11 +67,10 @@ def get_container(container_id):
 
 
 @docker_bp.route('/containers', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_container():
     """Create a new container."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'image' not in data:
         return jsonify({'error': 'image is required'}), 400
@@ -95,11 +90,10 @@ def create_container():
 
 
 @docker_bp.route('/containers/run', methods=['POST'])
-@jwt_required()
 @admin_required
 def run_container():
     """Run a new container (create and start)."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'image' not in data:
         return jsonify({'error': 'image is required'}), 400
@@ -119,7 +113,6 @@ def run_container():
 
 
 @docker_bp.route('/containers/<container_id>/start', methods=['POST'])
-@jwt_required()
 @admin_required
 def start_container(container_id):
     """Start a container."""
@@ -127,46 +120,55 @@ def start_container(container_id):
     return jsonify(result), 200 if result['success'] else 400
 
 
+def _reject_if_protected(container_id):
+    """Return a 403 response if the container is ServerKit's own, else None.
+
+    Stopping/restarting/removing the panel's own containers would take
+    ServerKit offline, so these lifecycle actions are blocked outright.
+    """
+    if DockerService.is_protected_container(container_id):
+        return jsonify({
+            'error': 'This is a ServerKit system container and cannot be '
+                     'controlled from here. Managing it would take the panel offline.'
+        }), 403
+    return None
+
+
 @docker_bp.route('/containers/<container_id>/stop', methods=['POST'])
-@jwt_required()
 @admin_required
 def stop_container(container_id):
     """Stop a container."""
-    data = request.get_json() or {}
+    blocked = _reject_if_protected(container_id)
+    if blocked:
+        return blocked
+    data = json_object()
     timeout = data.get('timeout', 10)
     result = DockerService.stop_container(container_id, timeout)
     return jsonify(result), 200 if result['success'] else 400
 
 
 @docker_bp.route('/containers/<container_id>/restart', methods=['POST'])
-@jwt_required()
 @admin_required
 def restart_container(container_id):
     """Restart a container."""
-    data = request.get_json() or {}
+    blocked = _reject_if_protected(container_id)
+    if blocked:
+        return blocked
+    data = json_object()
     timeout = data.get('timeout', 10)
     result = DockerService.restart_container(container_id, timeout)
     return jsonify(result), 200 if result['success'] else 400
 
 
-PROTECTED_CONTAINERS = ['serverkit-frontend', 'serverkit_frontend', 'serverkit']
-
 @docker_bp.route('/containers/<container_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def remove_container(container_id):
     """Remove a container."""
-    # Protect ServerKit containers from deletion
-    container = DockerService.get_container(container_id)
-    if container:
-        container_name = container.get('name', '').lower().replace('/', '')
-        if any(protected in container_name for protected in PROTECTED_CONTAINERS):
-            return jsonify({
-                'success': False,
-                'error': 'Cannot delete ServerKit system container. This container is required for the panel to function.'
-            }), 403
+    blocked = _reject_if_protected(container_id)
+    if blocked:
+        return blocked
 
-    data = request.get_json() or {}
+    data = json_object()
     force = data.get('force', False)
     volumes = data.get('volumes', False)
     result = DockerService.remove_container(container_id, force, volumes)
@@ -174,13 +176,30 @@ def remove_container(container_id):
 
 
 @docker_bp.route('/containers/<container_id>/logs', methods=['GET'])
-@jwt_required()
+@admin_required
 def get_container_logs(container_id):
-    """Get container logs."""
+    """Get container logs.
+
+    Admin-only (Decision 7): raw container logs can carry app secrets and there
+    is no container→app linkage to gate on; per-app logs go through apps.py."""
     tail = request.args.get('tail', 100, type=int)
     since = request.args.get('since')
     result = DockerService.get_container_logs(container_id, tail, since)
     return jsonify(result), 200
+
+
+@docker_bp.route('/containers/stats', methods=['POST'])
+@jwt_required()
+def get_containers_stats():
+    """Get resource stats for multiple containers."""
+    data = json_object()
+    container_ids = data.get('ids') or data.get('container_ids') or []
+
+    if not isinstance(container_ids, list):
+        return jsonify({'error': 'ids must be a list'}), 400
+
+    stats = DockerService.get_containers_stats(container_ids)
+    return jsonify({'stats': stats}), 200
 
 
 @docker_bp.route('/containers/<container_id>/stats', methods=['GET'])
@@ -194,11 +213,10 @@ def get_container_stats(container_id):
 
 
 @docker_bp.route('/containers/<container_id>/exec', methods=['POST'])
-@jwt_required()
 @admin_required
 def exec_container(container_id):
     """Execute a command in a container."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'command' not in data:
         return jsonify({'error': 'command is required'}), 400
@@ -218,11 +236,10 @@ def list_images():
 
 
 @docker_bp.route('/images/pull', methods=['POST'])
-@jwt_required()
 @admin_required
 def pull_image():
     """Pull an image from registry."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'image' not in data:
         return jsonify({'error': 'image is required'}), 400
@@ -235,22 +252,20 @@ def pull_image():
 
 
 @docker_bp.route('/images/<image_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def remove_image(image_id):
     """Remove an image."""
-    data = request.get_json() or {}
+    data = json_object()
     force = data.get('force', False)
     result = DockerService.remove_image(image_id, force)
     return jsonify(result), 200 if result['success'] else 400
 
 
 @docker_bp.route('/images/build', methods=['POST'])
-@jwt_required()
 @admin_required
 def build_image():
     """Build an image from Dockerfile."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data or 'tag' not in data:
         return jsonify({'error': 'path and tag are required'}), 400
@@ -265,11 +280,10 @@ def build_image():
 
 
 @docker_bp.route('/images/tag', methods=['POST'])
-@jwt_required()
 @admin_required
 def tag_image():
     """Tag an image."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'source' not in data or 'target' not in data:
         return jsonify({'error': 'source and target are required'}), 400
@@ -289,11 +303,10 @@ def list_networks():
 
 
 @docker_bp.route('/networks', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_network():
     """Create a network."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'name' not in data:
         return jsonify({'error': 'name is required'}), 400
@@ -306,7 +319,6 @@ def create_network():
 
 
 @docker_bp.route('/networks/<network_id>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def remove_network(network_id):
     """Remove a network."""
@@ -325,11 +337,10 @@ def list_volumes():
 
 
 @docker_bp.route('/volumes', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_volume():
     """Create a volume."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'name' not in data:
         return jsonify({'error': 'name is required'}), 400
@@ -342,11 +353,10 @@ def create_volume():
 
 
 @docker_bp.route('/volumes/<volume_name>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def remove_volume(volume_name):
     """Remove a volume."""
-    data = request.get_json() or {}
+    data = json_object()
     force = data.get('force', False)
     result = DockerService.remove_volume(volume_name, force)
     return jsonify(result), 200 if result['success'] else 400
@@ -354,12 +364,19 @@ def remove_volume(volume_name):
 
 # ==================== DOCKER COMPOSE ====================
 
-@docker_bp.route('/compose/up', methods=['POST'])
+@docker_bp.route('/compose/list', methods=['GET'])
 @jwt_required()
+def compose_list():
+    """List Docker Compose projects."""
+    projects = DockerService.compose_list()
+    return jsonify({'projects': projects}), 200
+
+
+@docker_bp.route('/compose/up', methods=['POST'])
 @admin_required
 def compose_up():
     """Start Docker Compose services."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -373,11 +390,10 @@ def compose_up():
 
 
 @docker_bp.route('/compose/down', methods=['POST'])
-@jwt_required()
 @admin_required
 def compose_down():
     """Stop Docker Compose services."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -391,10 +407,10 @@ def compose_down():
 
 
 @docker_bp.route('/compose/ps', methods=['POST'])
-@jwt_required()
+@admin_required
 def compose_ps():
     """List Docker Compose services."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -404,10 +420,10 @@ def compose_ps():
 
 
 @docker_bp.route('/compose/logs', methods=['POST'])
-@jwt_required()
+@admin_required
 def compose_logs():
     """Get Docker Compose logs."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -421,11 +437,10 @@ def compose_logs():
 
 
 @docker_bp.route('/compose/restart', methods=['POST'])
-@jwt_required()
 @admin_required
 def compose_restart():
     """Restart Docker Compose services."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -437,7 +452,6 @@ def compose_restart():
 # ==================== CLEANUP ====================
 
 @docker_bp.route('/cleanup', methods=['POST'])
-@jwt_required()
 @admin_required
 def docker_cleanup():
     """Clean up unused Docker resources.
@@ -453,9 +467,8 @@ def docker_cleanup():
     - ServerKit containers
     - Images in use
     """
-    import subprocess
 
-    data = request.get_json() or {}
+    data = json_object()
     include_volumes = data.get('volumes', False)
 
     results = {
@@ -468,16 +481,14 @@ def docker_cleanup():
     # Get list of protected container IDs (ServerKit)
     protected_ids = set()
     try:
-        list_result = subprocess.run(
-            ['docker', 'ps', '-a', '--format', '{{.ID}} {{.Names}}'],
-            capture_output=True, text=True
-        )
-        for line in list_result.stdout.strip().split('\n'):
+        list_result = DockerService.run(['ps', '-a', '--format', '{{.ID}} {{.Names}}'],
+                                        timeout=None)
+        for line in list_result['output'].strip().split('\n'):
             if line:
                 parts = line.split(' ', 1)
                 if len(parts) == 2:
                     container_id, name = parts
-                    if any(p in name.lower() for p in PROTECTED_CONTAINERS):
+                    if DockerService.is_protected_name(name):
                         protected_ids.add(container_id)
     except Exception:
         pass
@@ -485,65 +496,56 @@ def docker_cleanup():
     # Remove stopped containers (except protected ones)
     try:
         # Get stopped containers
-        result = subprocess.run(
-            ['docker', 'ps', '-a', '-q', '-f', 'status=exited'],
-            capture_output=True, text=True
-        )
-        stopped_ids = [id for id in result.stdout.strip().split('\n') if id and id not in protected_ids]
+        result = DockerService.run(['ps', '-a', '-q', '-f', 'status=exited'],
+                                   timeout=None)
+        stopped_ids = [id for id in result['output'].strip().split('\n')
+                       if id and id not in protected_ids]
 
         if stopped_ids:
-            remove_result = subprocess.run(
-                ['docker', 'rm'] + stopped_ids,
-                capture_output=True, text=True
-            )
+            remove_result = DockerService.run(['rm'] + stopped_ids, timeout=None)
             results['containers'] = {
                 'removed': len(stopped_ids),
-                'success': remove_result.returncode == 0
+                'success': remove_result['success']
             }
         else:
             results['containers'] = {'removed': 0, 'success': True}
-    except Exception as e:
-        results['containers'] = {'error': str(e)}
+    except Exception:
+        logger.exception('Docker cleanup step failed')
+        results['containers'] = {'error': 'Cleanup step failed; see server log'}
 
     # Remove dangling images
     try:
-        result = subprocess.run(
-            ['docker', 'image', 'prune', '-f'],
-            capture_output=True, text=True
-        )
+        result = DockerService.run(['image', 'prune', '-f'], timeout=None)
         results['images'] = {
-            'success': result.returncode == 0,
-            'output': result.stdout.strip()
+            'success': result['success'],
+            'output': result['output'].strip()
         }
-    except Exception as e:
-        results['images'] = {'error': str(e)}
+    except Exception:
+        logger.exception('Docker cleanup step failed')
+        results['images'] = {'error': 'Cleanup step failed; see server log'}
 
     # Remove unused networks
     try:
-        result = subprocess.run(
-            ['docker', 'network', 'prune', '-f'],
-            capture_output=True, text=True
-        )
+        result = DockerService.run(['network', 'prune', '-f'], timeout=None)
         results['networks'] = {
-            'success': result.returncode == 0,
-            'output': result.stdout.strip()
+            'success': result['success'],
+            'output': result['output'].strip()
         }
-    except Exception as e:
-        results['networks'] = {'error': str(e)}
+    except Exception:
+        logger.exception('Docker cleanup step failed')
+        results['networks'] = {'error': 'Cleanup step failed; see server log'}
 
     # Remove unused volumes (optional)
     if include_volumes:
         try:
-            result = subprocess.run(
-                ['docker', 'volume', 'prune', '-f'],
-                capture_output=True, text=True
-            )
+            result = DockerService.run(['volume', 'prune', '-f'], timeout=None)
             results['volumes'] = {
-                'success': result.returncode == 0,
-                'output': result.stdout.strip()
+                'success': result['success'],
+                'output': result['output'].strip()
             }
-        except Exception as e:
-            results['volumes'] = {'error': str(e)}
+        except Exception:
+            logger.exception('Docker cleanup step failed')
+            results['volumes'] = {'error': 'Cleanup step failed; see server log'}
     else:
         results['volumes'] = {'skipped': True, 'message': 'Volume cleanup not requested'}
 
@@ -555,7 +557,6 @@ def docker_cleanup():
 
 
 @docker_bp.route('/cleanup/apps', methods=['POST'])
-@jwt_required()
 @admin_required
 def cleanup_all_apps():
     """Remove all user-deployed Docker apps.
@@ -574,7 +575,11 @@ def cleanup_all_apps():
     results = []
 
     # Get all apps from database
-    docker_apps = Application.query.filter_by(app_type='docker').all()
+    # query_active: this loop runs compose_down(volumes=True), rmtree(root_path)
+    # and a HARD db.session.delete. Over tombstones it would destroy the data a
+    # soft delete deliberately kept and empty the Recycle Bin as a side effect of
+    # a Docker cleanup. Purging a deleted app is the bin's job, not this one's.
+    docker_apps = Application.query_active().filter_by(app_type='docker').all()
 
     for app in docker_apps:
         app_result = {'name': app.name, 'success': True, 'steps': []}
@@ -584,24 +589,27 @@ def cleanup_all_apps():
             try:
                 compose_result = DockerService.compose_down(app.root_path, volumes=True, remove_orphans=True)
                 app_result['steps'].append({'action': 'docker_down', 'success': compose_result.get('success', False)})
-            except Exception as e:
-                app_result['steps'].append({'action': 'docker_down', 'error': str(e)})
+            except Exception:
+                logger.exception('App cleanup step failed')
+                app_result['steps'].append({'action': 'docker_down', 'error': 'Step failed; see server log'})
                 app_result['success'] = False
 
             # Delete folder
             try:
                 shutil.rmtree(app.root_path)
                 app_result['steps'].append({'action': 'delete_folder', 'success': True})
-            except Exception as e:
-                app_result['steps'].append({'action': 'delete_folder', 'error': str(e)})
+            except Exception:
+                logger.exception('App cleanup step failed')
+                app_result['steps'].append({'action': 'delete_folder', 'error': 'Step failed; see server log'})
                 app_result['success'] = False
 
         # Remove from database
         try:
             db.session.delete(app)
             app_result['steps'].append({'action': 'delete_db', 'success': True})
-        except Exception as e:
-            app_result['steps'].append({'action': 'delete_db', 'error': str(e)})
+        except Exception:
+            logger.exception('App cleanup step failed')
+            app_result['steps'].append({'action': 'delete_db', 'error': 'Step failed; see server log'})
             app_result['success'] = False
 
         results.append(app_result)
@@ -609,27 +617,25 @@ def cleanup_all_apps():
     # Commit database changes
     try:
         db.session.commit()
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({
-            'success': False,
-            'error': f'Database commit failed: {str(e)}',
-            'results': results
-        }), 500
+    except Exception as exc:  # noqa: BLE001 - reported, not swallowed
+        # The per-item results are the caller's half-done work and must
+        # survive; only the exception text is dropped.
+        body, status = unexpected_response(exc)
+        body['results'] = results
+        return body, status
 
     return jsonify({
         'success': True,
-        'message': f'Removed {len(results)} apps',
+        'message': f'Removed {len(results)} services',
         'results': results
     }), 200
 
 
 @docker_bp.route('/compose/pull', methods=['POST'])
-@jwt_required()
 @admin_required
 def compose_pull():
     """Pull Docker Compose images."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -639,10 +645,10 @@ def compose_pull():
 
 
 @docker_bp.route('/compose/validate', methods=['POST'])
-@jwt_required()
+@admin_required
 def compose_validate():
     """Validate a Docker Compose file."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -652,10 +658,10 @@ def compose_validate():
 
 
 @docker_bp.route('/compose/config', methods=['POST'])
-@jwt_required()
+@admin_required
 def compose_config():
     """Get parsed Docker Compose configuration."""
-    data = request.get_json()
+    data = json_object()
 
     if not data or 'path' not in data:
         return jsonify({'error': 'path is required'}), 400
@@ -667,11 +673,10 @@ def compose_config():
 # ==================== UTILITY ====================
 
 @docker_bp.route('/prune', methods=['POST'])
-@jwt_required()
 @admin_required
 def prune_system():
     """Remove unused Docker resources."""
-    data = request.get_json() or {}
+    data = json_object()
     result = DockerService.prune_system(
         data.get('all', False),
         data.get('volumes', False)
@@ -682,11 +687,10 @@ def prune_system():
 # ==================== DOCKER APP ====================
 
 @docker_bp.route('/apps', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_docker_app():
     """Create a Docker-based application."""
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400

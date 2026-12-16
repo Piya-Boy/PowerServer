@@ -1,6 +1,7 @@
 id: wordpress
 name: WordPress
-version: "6.4"
+version: "7.1.5"
+revision: 2
 description: World's most popular content management system for blogs and websites
 icon: https://serverkit.ai/imgs/template-icons/wordpress.png
 website: https://wordpress.org
@@ -11,10 +12,15 @@ categories:
   - website
 
 variables:
+  - name: VERSION
+    description: WordPress image tag (WP core + PHP variant, e.g. 7.1.5-php8.3-apache)
+    type: string
+    default: "7.1.5-php8.3-apache"
+    hidden: true
   - name: HTTP_PORT
     description: HTTP port
     type: port
-    default: "8080"
+    default: "8300"
     hidden: true
   - name: DB_PASSWORD
     description: MySQL root password
@@ -40,10 +46,17 @@ volumes:
     path: /var/lib/mysql
     description: MySQL data
 
+requirements:
+  memory: 1GB
+  storage: 5GB
+
 compose:
   services:
     wordpress:
-      image: wordpress:${VERSION:-6.4-apache}
+      image: serverkit-wp-runtime:${APP_NAME}
+      build:
+        context: .
+        dockerfile: Dockerfile.serverkit-php
       container_name: ${APP_NAME}
       restart: unless-stopped
       environment:
@@ -57,9 +70,15 @@ compose:
         - "${HTTP_PORT}:80"
       depends_on:
         - db
+        - redis
+
+    redis:
+      image: redis:7-alpine
+      container_name: ${APP_NAME}-redis
+      restart: unless-stopped
 
     db:
-      image: mysql:8.0
+      image: mysql:8.4
       container_name: ${APP_NAME}-db
       restart: unless-stopped
       environment:
@@ -73,3 +92,23 @@ compose:
   volumes:
     wordpress_html:
     wordpress_db:
+
+files:
+  - path: Dockerfile.serverkit-php
+    content: |
+      FROM wordpress:${VERSION}
+      RUN php -r '$v=PHP_MAJOR_VERSION.".".PHP_MINOR_VERSION; $min=["8.2"=>"8.2.35","8.3"=>"8.3.36"]; exit(isset($min[$v]) && version_compare(PHP_VERSION,$min[$v],">=") ? 0 : 1);' \
+       && docker-php-ext-install pdo_mysql
+      RUN pecl install redis \
+       && docker-php-ext-enable redis \
+       && rm -rf /tmp/pear \
+       && php -r 'exit(extension_loaded("redis") ? 0 : 1);'
+      RUN apt-get update \
+       && apt-get install -y --no-install-recommends libxml2-dev \
+       && docker-php-ext-install soap \
+       && apt-get purge -y --auto-remove libxml2-dev \
+       && rm -rf /var/lib/apt/lists/* \
+       && php -r 'exit(extension_loaded("soap") ? 0 : 1);'
+      RUN printf 'session.upload_progress.enabled=0\n' > /usr/local/etc/php/conf.d/zz-serverkit-security.ini \
+       && printf 'php_admin_flag session.upload_progress.enabled Off\n' > /etc/apache2/conf-available/serverkit-php-security.conf \
+       && a2enconf serverkit-php-security

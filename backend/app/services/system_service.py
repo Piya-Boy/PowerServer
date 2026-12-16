@@ -4,18 +4,29 @@ import subprocess
 import os
 from datetime import datetime
 
+from app.utils.formatting import format_bytes
+from app.utils.system import run_checked, run_privileged
+
 
 class SystemService:
     """Service for collecting system metrics and information."""
 
     @staticmethod
+    def database_reachable():
+        """True when the panel database answers ``SELECT 1``."""
+        from sqlalchemy import text
+        from app import db
+        try:
+            db.session.execute(text('SELECT 1'))
+            return True
+        except Exception:
+            db.session.rollback()
+            return False
+
+    @staticmethod
     def get_size(bytes_val):
         """Convert bytes to human readable format."""
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if bytes_val < 1024:
-                return f"{bytes_val:.1f}{unit}"
-            bytes_val /= 1024
-        return f"{bytes_val:.1f}PB"
+        return format_bytes(bytes_val, suffix_sep='')
 
     @classmethod
     def get_cpu_metrics(cls):
@@ -33,9 +44,11 @@ class SystemService:
             'count_physical': cpu_count,
             'count_logical': cpu_count_logical,
             'frequency': {
-                'current': cpu_freq.current if cpu_freq else 0,
-                'min': cpu_freq.min if cpu_freq else 0,
-                'max': cpu_freq.max if cpu_freq else 0
+                # None when the platform can't report frequency — 0 MHz would
+                # read as a real measurement.
+                'current': cpu_freq.current if cpu_freq else None,
+                'min': cpu_freq.min if cpu_freq else None,
+                'max': cpu_freq.max if cpu_freq else None
             },
             'per_cpu': per_cpu
         }
@@ -46,8 +59,8 @@ class SystemService:
         memory = psutil.virtual_memory()
         swap = psutil.swap_memory()
 
-        # Get cached memory (available on Linux)
-        cached = getattr(memory, 'cached', 0)
+        # Get cached memory (available on Linux only; None = not determined)
+        cached = getattr(memory, 'cached', None)
 
         return {
             'ram': {
@@ -59,7 +72,7 @@ class SystemService:
                 'total_human': cls.get_size(memory.total),
                 'available_human': cls.get_size(memory.available),
                 'used_human': cls.get_size(memory.used),
-                'cached_human': cls.get_size(cached)
+                'cached_human': cls.get_size(cached) if cached is not None else None
             },
             'swap': {
                 'total': swap.total,
@@ -114,18 +127,46 @@ class SystemService:
 
     @classmethod
     def get_network_metrics(cls):
-        """Get network usage metrics."""
-        net_io = psutil.net_io_counters()
-        net_if = psutil.net_if_addrs()
-        net_stats = psutil.net_if_stats()
+        """Get network usage metrics.
+
+        Probe honesty: mirrors the disk I/O block — when
+        net_io_counters/net_if_* fail or return nothing, the corresponding
+        section is None/empty rather than raising (which would kill the whole
+        live metrics broadcast) or fabricating zeros.
+        """
+        try:
+            net_io = psutil.net_io_counters()
+            if net_io is not None:
+                io_stats = {
+                    'bytes_sent': net_io.bytes_sent,
+                    'bytes_recv': net_io.bytes_recv,
+                    'packets_sent': net_io.packets_sent,
+                    'packets_recv': net_io.packets_recv,
+                    'bytes_sent_human': cls.get_size(net_io.bytes_sent),
+                    'bytes_recv_human': cls.get_size(net_io.bytes_recv),
+                }
+            else:
+                io_stats = None
+        except Exception:
+            io_stats = None
+
+        try:
+            net_if = psutil.net_if_addrs()
+        except Exception:
+            net_if = {}
+        try:
+            net_stats = psutil.net_if_stats()
+        except Exception:
+            net_stats = {}
 
         interfaces = []
         for name, addrs in net_if.items():
             stats = net_stats.get(name)
             interface = {
                 'name': name,
-                'is_up': stats.isup if stats else False,
-                'speed': stats.speed if stats else 0,
+                # None = could not determine; False/0 would assert "down"/"0 Mbps"
+                'is_up': stats.isup if stats else None,
+                'speed': stats.speed if stats else None,
                 'addresses': []
             }
             for addr in addrs:
@@ -136,27 +177,14 @@ class SystemService:
                 })
             interfaces.append(interface)
 
-        # Wrap I/O stats in 'io' object for frontend compatibility
-        io_stats = {
-            'bytes_sent': net_io.bytes_sent,
-            'bytes_recv': net_io.bytes_recv,
-            'packets_sent': net_io.packets_sent,
-            'packets_recv': net_io.packets_recv,
-            'bytes_sent_human': cls.get_size(net_io.bytes_sent),
-            'bytes_recv_human': cls.get_size(net_io.bytes_recv),
-        }
-
-        return {
+        result = {
             'io': io_stats,
-            # Keep flat values for backwards compatibility
-            'bytes_sent': net_io.bytes_sent,
-            'bytes_recv': net_io.bytes_recv,
-            'packets_sent': net_io.packets_sent,
-            'packets_recv': net_io.packets_recv,
-            'bytes_sent_human': cls.get_size(net_io.bytes_sent),
-            'bytes_recv_human': cls.get_size(net_io.bytes_recv),
             'interfaces': interfaces
         }
+        if io_stats is not None:
+            # Keep flat values for backwards compatibility
+            result.update(io_stats)
+        return result
 
     @classmethod
     def get_load_average(cls):
@@ -169,8 +197,9 @@ class SystemService:
                 '15min': round(load[2], 2)
             }
         except (AttributeError, OSError):
-            # Windows doesn't support getloadavg
-            return {'1min': 0, '5min': 0, '15min': 0}
+            # Windows doesn't support getloadavg — None = not determined,
+            # never a fake zero load.
+            return {'1min': None, '5min': None, '15min': None}
 
     @classmethod
     def get_system_info(cls):
@@ -273,6 +302,25 @@ class SystemService:
 
         return ' '.join(parts) if parts else '0m'
 
+    # Plain @staticmethod. It was @classmethod stacked on @staticmethod, which
+    # only ever worked because 3.9 let classmethod chain to another descriptor —
+    # deprecated in 3.11, REMOVED in 3.13, where the chain stops collapsing and
+    # `cls._is_iana_timezone(tz)` starts passing cls as the first argument:
+    # "takes 1 positional argument but 2 were given". Calling a staticmethod
+    # through `cls.` is fine, so the call sites need no change.
+    @staticmethod
+    def _is_iana_timezone(value):
+        """True if `value` looks like an IANA zone key (Area/Location or a small
+        set of bare names), i.e. something Intl/zoneinfo will accept. Excludes
+        platform display names like 'Eastern Daylight Time' (they contain spaces
+        and no slash)."""
+        if not value or not isinstance(value, str):
+            return False
+        v = value.strip()
+        if v in ('UTC', 'GMT', 'Zulu'):
+            return True
+        return '/' in v and ' ' not in v
+
     @classmethod
     def get_server_time(cls):
         """Get current server time and timezone info."""
@@ -297,14 +345,29 @@ class SystemService:
         # Fallback: try timedatectl on systemd systems
         if not timezone_id:
             try:
-                result = subprocess.run(
-                    ['timedatectl', 'show', '--property=Timezone', '--value'],
-                    capture_output=True, text=True, timeout=5
-                )
-                if result.returncode == 0:
-                    timezone_id = result.stdout.strip()
+                result = run_checked(
+                    ['timedatectl', 'show', '--property=Timezone', '--value'], timeout=5)
+                if result['success']:
+                    timezone_id = result['output'].strip()
             except Exception:
                 pass
+
+        # Cross-platform fallback (works on Windows/macOS dev boxes that have
+        # neither /etc/timezone nor timedatectl): resolve the local IANA zone.
+        if not timezone_id:
+            try:
+                from tzlocal import get_localzone_name
+                timezone_id = get_localzone_name()
+            except Exception:
+                pass
+
+        # Only ever expose an IANA-style id. Python's time.tzname yields a
+        # platform *display* name on Windows ("Eastern Daylight Time") which is
+        # NOT a valid Intl/zoneinfo key and would crash time-formatting in the
+        # UI. Keep the display name in timezone_name; leave timezone_id null when
+        # we can't produce a real IANA zone (the UI then uses the local zone).
+        if timezone_id and not cls._is_iana_timezone(timezone_id):
+            timezone_id = None
 
         # Calculate UTC offset
         utc_offset_seconds = (now - utc_now).total_seconds()
@@ -317,7 +380,7 @@ class SystemService:
             'current_time_formatted': now.strftime('%Y-%m-%d %H:%M:%S'),
             'utc_time': utc_now.isoformat(),
             'timezone_name': tz_name,
-            'timezone_id': timezone_id or tz_name,
+            'timezone_id': timezone_id,  # IANA or null (never the display name)
             'utc_offset': utc_offset_str,
             'utc_offset_seconds': int(utc_offset_seconds)
         }
@@ -327,12 +390,9 @@ class SystemService:
         """Get list of available timezones."""
         try:
             # Use timedatectl to list timezones on systemd systems
-            result = subprocess.run(
-                ['timedatectl', 'list-timezones'],
-                capture_output=True, text=True, timeout=10
-            )
-            if result.returncode == 0:
-                return result.stdout.strip().split('\n')
+            result = run_checked(['timedatectl', 'list-timezones'], timeout=10)
+            if result['success']:
+                return result['output'].strip().split('\n')
         except Exception:
             pass
 
@@ -375,23 +435,23 @@ class SystemService:
 
         try:
             # Try timedatectl first (systemd)
-            result = subprocess.run(
-                ['sudo', 'timedatectl', 'set-timezone', timezone_id],
-                capture_output=True, text=True, timeout=10
+            result = run_privileged(
+                ['timedatectl', 'set-timezone', timezone_id],
+                timeout=10
             )
             if result.returncode == 0:
                 return {'success': True, 'message': f'Timezone set to {timezone_id}'}
 
             # Fallback: symlink method
-            result = subprocess.run(
-                ['sudo', 'ln', '-sf', f'/usr/share/zoneinfo/{timezone_id}', '/etc/localtime'],
-                capture_output=True, text=True, timeout=10
+            result = run_privileged(
+                ['ln', '-sf', f'/usr/share/zoneinfo/{timezone_id}', '/etc/localtime'],
+                timeout=10
             )
             if result.returncode == 0:
                 # Also update /etc/timezone
-                subprocess.run(
-                    ['sudo', 'bash', '-c', f'echo "{timezone_id}" > /etc/timezone'],
-                    capture_output=True, text=True, timeout=10
+                run_privileged(
+                    ['bash', '-c', f'echo "{timezone_id}" > /etc/timezone'],
+                    timeout=10
                 )
                 return {'success': True, 'message': f'Timezone set to {timezone_id}'}
 
@@ -403,14 +463,26 @@ class SystemService:
 
     @classmethod
     def get_all_metrics(cls):
-        """Get all system metrics at once."""
-        return {
-            'cpu': cls.get_cpu_metrics(),
-            'memory': cls.get_memory_metrics(),
-            'disk': cls.get_disk_metrics(),
-            'network': cls.get_network_metrics(),
-            'load_average': cls.get_load_average(),
-            'system': cls.get_system_info(),
-            'time': cls.get_server_time(),
-            'timestamp': datetime.utcnow().isoformat()
-        }
+        """Get all system metrics at once.
+
+        Each section is collected independently: one failed probe blanks only
+        its own section (None), never the others — a single psutil failure
+        must not freeze every chart.
+        """
+        sections = (
+            ('cpu', cls.get_cpu_metrics),
+            ('memory', cls.get_memory_metrics),
+            ('disk', cls.get_disk_metrics),
+            ('network', cls.get_network_metrics),
+            ('load_average', cls.get_load_average),
+            ('system', cls.get_system_info),
+            ('time', cls.get_server_time),
+        )
+        metrics = {}
+        for key, collector in sections:
+            try:
+                metrics[key] = collector()
+            except Exception:
+                metrics[key] = None
+        metrics['timestamp'] = datetime.utcnow().isoformat()
+        return metrics

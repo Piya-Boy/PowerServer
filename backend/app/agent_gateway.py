@@ -5,15 +5,29 @@ WebSocket gateway for ServerKit agents.
 Handles agent connections, authentication, and message routing.
 """
 
+import json
+import logging
+import time
+
 from flask import request
 from flask_socketio import Namespace, emit, disconnect
-import json
-import time
+
+from app import sockets_rooms as rooms
 
 from app.services.agent_registry import agent_registry
 from app.models.server import Server
-from app.utils.ip_utils import is_ip_allowed
-from app.services.anomaly_detection_service import anomaly_detection_service
+
+logger = logging.getLogger(__name__)
+
+# The per-IP auth rate limiter is transport-neutral state and lives with the
+# shared handshake door in agent_registry. Re-exported here for
+# callers/tests that historically reached it via the gateway module.
+from app.services.agent_registry import (  # noqa: F401
+    _AUTH_RATE_LIMIT,
+    _AUTH_RATE_WINDOW,
+    _auth_attempts,
+    _check_auth_rate_limit,
+)
 
 
 class AgentNamespace(Namespace):
@@ -27,17 +41,22 @@ class AgentNamespace(Namespace):
         """Handle agent connection attempt"""
         # Connection is not authenticated yet
         # Agent must send auth message first
-        print(f"[AgentGateway] New connection from {request.remote_addr}")
+        logger.info("New connection from %s", request.remote_addr)
 
     def on_disconnect(self):
         """Handle agent disconnection"""
         sid = request.sid
-        print(f"[AgentGateway] Disconnect: {sid}")
+        logger.info("Disconnect: %s", sid)
         agent_registry.unregister_agent(sid, reason='disconnect')
 
     def on_auth(self, data):
         """
         Handle agent authentication.
+
+        Thin adapter over agent_registry.authenticate_and_register — the
+        handshake sequence itself is transport-neutral and shared
+        with the long-poll /connect endpoint; this handler only translates
+        the outcome into socket emits/disconnects.
 
         Expected data:
         {
@@ -50,64 +69,34 @@ class AgentNamespace(Namespace):
         }
         """
         sid = request.sid
-        agent_id = data.get('agent_id')
-        api_key_prefix = data.get('api_key_prefix')
-        signature = data.get('signature')
-        timestamp = data.get('timestamp', 0)
-        nonce = data.get('nonce')  # Optional for backward compatibility
-
         ip_address = request.remote_addr
-        print(f"[AgentGateway] Auth attempt from agent {agent_id} at {ip_address}")
+        logger.info("Auth attempt from agent %s at %s",
+                    (data or {}).get('agent_id'), ip_address)
 
-        if not all([agent_id, api_key_prefix, signature]):
-            emit('auth_fail', {
-                'type': 'auth_fail',
-                'error': 'Missing required fields'
-            })
-            disconnect()
-            return
-
-        # Verify authentication (includes signature verification and replay protection)
-        server = agent_registry.verify_agent_auth(
-            agent_id, api_key_prefix, signature, timestamp,
-            nonce=nonce, ip_address=ip_address
-        )
-
-        if not server:
-            emit('auth_fail', {
-                'type': 'auth_fail',
-                'error': 'Authentication failed'
-            })
-            disconnect()
-            return
-
-        # Check IP allowlist
-        if server.allowed_ips and len(server.allowed_ips) > 0:
-            if not is_ip_allowed(ip_address, server.allowed_ips):
-                # Log security event
-                anomaly_detection_service.track_ip_blocked(
-                    server.id, ip_address, server.allowed_ips
-                )
-                emit('auth_fail', {
-                    'type': 'auth_fail',
-                    'error': 'IP address not allowed'
-                })
-                print(f"[AgentGateway] IP {ip_address} blocked for server {server.id}")
-                disconnect()
-                return
-
-        # Check for new IP and create info alert
-        anomaly_detection_service.check_new_ip(server.id, ip_address)
-
-        # Register agent
-        agent_version = request.headers.get('User-Agent', '').replace('ServerKit-Agent/', '')
-
-        session_token = agent_registry.register_agent(
-            server_id=server.id,
+        session_token, server, error = agent_registry.authenticate_and_register(
+            data or {},
+            ip_address,
+            user_agent=request.headers.get('User-Agent', ''),
+            transport='ws',
             socket_id=sid,
-            ip_address=ip_address,
-            agent_version=agent_version
         )
+
+        if error == 'rate_limited':
+            emit('auth_response', {'success': False, 'error': 'Rate limit exceeded'}, room=request.sid, namespace='/agent')
+            return
+        if error is not None:
+            messages = {
+                'missing_fields': 'Missing required fields',
+                'auth_failed': 'Authentication failed',
+                'ip_not_allowed': 'IP address not allowed',
+                'registration_failed': 'Registration failed',
+            }
+            emit('auth_fail', {
+                'type': 'auth_fail',
+                'error': messages.get(error, 'Authentication failed')
+            })
+            disconnect()
+            return
 
         # Calculate token expiry (1 hour)
         expires = int((time.time() + 3600) * 1000)
@@ -118,8 +107,6 @@ class AgentNamespace(Namespace):
             'expires': expires,
             'server_id': server.id
         })
-
-        print(f"[AgentGateway] Agent {agent_id} authenticated successfully from {ip_address}")
 
     def on_heartbeat(self, data):
         """
@@ -149,7 +136,10 @@ class AgentNamespace(Namespace):
             return
 
         metrics = data.get('metrics', {})
-        agent_registry.update_heartbeat(agent.server_id, metrics)
+        agent_registry.ingest_agent_state(
+            agent, metrics=metrics,
+            permission_level=data.get('permission_level'),
+            service_checks=data.get('service_checks'))
 
         emit('heartbeat_ack', {'type': 'heartbeat_ack'})
 
@@ -204,7 +194,41 @@ class AgentNamespace(Namespace):
             return
 
         info = data.get('info', {})
-        agent_registry.update_system_info(agent.server_id, info)
+        agent_registry.ingest_agent_state(agent, sysinfo=info)
+
+    def on_capabilities(self, data):
+        """
+        Handle agent capability advertisement.
+
+        Sent by the agent right after auth succeeds (and on every
+        reconnect). The payload tells the panel which feature surfaces
+        this agent can drive — cron, docker, systemd, etc. — and is
+        used to filter target pickers in the UI.
+
+        Expected data:
+        {
+            "type": "capabilities",
+            "capabilities": {"docker": true, "cron": true, ...},
+            "platform": "linux",
+            "distro": "ubuntu",
+            "distro_version": "22.04"
+        }
+        """
+        sid = request.sid
+        agent = agent_registry.get_agent_by_socket(sid)
+
+        if not agent:
+            emit('error', {
+                'type': 'error',
+                'code': 'NOT_AUTHENTICATED',
+                'message': 'Not authenticated'
+            })
+            return
+
+        # Capability side-effects (incl. the WireGuard tunnel reconcile)
+        # happen inside the shared ingest so both transports — this WS
+        # handler and the long-poll /poll body — behave identically.
+        agent_registry.ingest_agent_state(agent, capabilities=data or {})
 
     def on_stream(self, data):
         """
@@ -226,18 +250,28 @@ class AgentNamespace(Namespace):
         channel = data.get('channel')
         stream_data = data.get('data')
 
-        # Broadcast to subscribers
-        # The channel format determines where to broadcast:
-        # - "metrics" -> room: f"server_{server_id}_metrics"
-        # - "container:xxx:logs" -> room: f"server_{server_id}_container_logs"
+        # A malformed/partial stream frame — exactly what the poll fallback
+        # exists to tolerate — can omit or null the channel. Calling
+        # .startswith on a non-string would raise AttributeError; drop the
+        # frame instead of letting the handler crash.
+        if not isinstance(channel, str) or not channel:
+            return
+
+        # Broadcast to subscribers. The channel format determines the room
+        # (grammar owned by app/sockets_rooms.py):
+        # - "metrics"              -> server_metrics_room
+        # - "container:xxx:logs"   -> server_container_logs_room
 
         if channel == 'metrics':
-            room = f"server_{agent.server_id}_metrics"
+            room = rooms.server_metrics_room(agent.server_id)
         elif channel.startswith('container:') and channel.endswith(':logs'):
-            container_id = channel.split(':')[1]
-            room = f"server_{agent.server_id}_container_{container_id}_logs"
+            parts = channel.split(':')
+            if len(parts) < 3:
+                return
+            container_id = parts[1]
+            room = rooms.server_container_logs_room(agent.server_id, container_id)
         else:
-            room = f"server_{agent.server_id}_{channel}"
+            room = rooms.server_channel_room(agent.server_id, channel)
 
         # Emit to the main namespace for UI clients
         from app import get_socketio
@@ -259,7 +293,7 @@ class AgentNamespace(Namespace):
         agent = agent_registry.get_agent_by_socket(sid)
 
         if agent:
-            print(f"[AgentGateway] Error from server {agent.server_id}: {data}")
+            logger.warning("Error from server %s: %s", agent.server_id, data)
 
     def on_credential_update_ack(self, data):
         """
@@ -288,7 +322,7 @@ class AgentNamespace(Namespace):
         success = data.get('success', False)
         error = data.get('error')
 
-        print(f"[AgentGateway] Credential update ack from {agent.server_id}: success={success}")
+        logger.info("Credential update ack from %s: success=%s", agent.server_id, success)
 
         if not rotation_id:
             emit('error', {
@@ -309,25 +343,29 @@ class AgentNamespace(Namespace):
                 # Complete the rotation
                 if server.complete_key_rotation(rotation_id):
                     db.session.commit()
-                    print(f"[AgentGateway] Key rotation completed for server {server.id}")
+                    logger.info("Key rotation completed for server %s", server.id)
 
                     # Clear nonces for this server since we have new credentials
                     from app.services.nonce_service import nonce_service
                     nonce_service.clear_server_nonces(server.id)
                 else:
-                    print(f"[AgentGateway] Key rotation completion failed for server {server.id}")
+                    logger.warning("Key rotation completion failed for server %s", server.id)
             else:
                 # Agent failed to update credentials, cancel rotation
                 server.cancel_key_rotation()
                 db.session.commit()
-                print(f"[AgentGateway] Key rotation cancelled for server {server.id}: {error}")
+                logger.info("Key rotation cancelled for server %s: %s", server.id, error)
 
-        except Exception as e:
-            print(f"[AgentGateway] Error handling credential update ack: {e}")
+        except Exception:
+            # Roll back the poisoned session so the next DB user on this
+            # worker doesn't inherit a broken transaction.
+            from app import db
+            db.session.rollback()
+            logger.exception("Error handling credential update ack")
 
 
 def init_agent_gateway(socketio):
     """Initialize the agent gateway namespace"""
     agent_registry.init_socketio(socketio)
     socketio.on_namespace(AgentNamespace('/agent'))
-    print("[AgentGateway] Agent gateway initialized on /agent namespace")
+    logger.info("Agent gateway initialized on /agent namespace")

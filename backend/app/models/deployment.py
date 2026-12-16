@@ -10,15 +10,16 @@ Supports:
 
 from datetime import datetime
 from app import db
+from app.models.json_column_mixin import JsonColumnMixin
 import json
 
 
-class Deployment(db.Model):
+class Deployment(JsonColumnMixin, db.Model):
     """Represents a single deployment of an application."""
     __tablename__ = 'deployments'
 
     id = db.Column(db.Integer, primary_key=True)
-    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=False)
+    app_id = db.Column(db.Integer, db.ForeignKey('applications.id'), nullable=False, index=True)
 
     # Version info
     version = db.Column(db.Integer, nullable=False)  # Sequential version number per app
@@ -37,7 +38,7 @@ class Deployment(db.Model):
     container_id = db.Column(db.String(100), nullable=True)
 
     # Deployment details
-    deployed_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    deployed_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
     deploy_trigger = db.Column(db.String(20), default='manual')  # manual, webhook, rollback
 
     # Build/deploy output
@@ -63,10 +64,7 @@ class Deployment(db.Model):
 
     def get_metadata(self):
         """Get metadata as dict."""
-        try:
-            return json.loads(self.extra_data) if self.extra_data else {}
-        except (json.JSONDecodeError, TypeError):
-            return {}
+        return self._json_read('extra_data')
 
     def set_metadata(self, data):
         """Set metadata from dict."""
@@ -93,7 +91,10 @@ class Deployment(db.Model):
         return None
 
     def to_dict(self, include_logs=False):
-        """Convert to dictionary for API response."""
+        """Convert to dictionary for API response.
+
+        Times are stored as naive UTC; the `Z` stops browsers reading them as local.
+        """
         result = {
             'id': self.id,
             'app_id': self.app_id,
@@ -109,11 +110,11 @@ class Deployment(db.Model):
             'deploy_trigger': self.deploy_trigger,
             'error_message': self.error_message,
             'metadata': self.get_metadata(),
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'build_started_at': self.build_started_at.isoformat() if self.build_started_at else None,
-            'build_completed_at': self.build_completed_at.isoformat() if self.build_completed_at else None,
-            'deploy_started_at': self.deploy_started_at.isoformat() if self.deploy_started_at else None,
-            'deploy_completed_at': self.deploy_completed_at.isoformat() if self.deploy_completed_at else None,
+            'created_at': self.created_at.isoformat() + 'Z' if self.created_at else None,
+            'build_started_at': self.build_started_at.isoformat() + 'Z' if self.build_started_at else None,
+            'build_completed_at': self.build_completed_at.isoformat() + 'Z' if self.build_completed_at else None,
+            'deploy_started_at': self.deploy_started_at.isoformat() + 'Z' if self.deploy_started_at else None,
+            'deploy_completed_at': self.deploy_completed_at.isoformat() + 'Z' if self.deploy_completed_at else None,
             'duration': self.duration,
             'build_duration': self.build_duration
         }
@@ -143,11 +144,18 @@ class Deployment(db.Model):
 
     @classmethod
     def get_previous(cls, app_id, before_version):
-        """Get previous successful deployment before a version."""
+        """Get previous successful deployment before a version.
+
+        A deploy marks the release it replaces ``rolled_back``, so "was live
+        once" is live-or-rolled_back with a completed deploy. Matching only
+        ``live`` found nothing for any app deployed twice: rollback without a
+        version always failed and no diff was ever generated.
+        """
         return cls.query.filter(
             cls.app_id == app_id,
             cls.version < before_version,
-            cls.status == 'live'
+            cls.status.in_(('live', 'rolled_back')),
+            cls.deploy_completed_at.isnot(None),
         ).order_by(cls.version.desc()).first()
 
     @classmethod
@@ -174,13 +182,13 @@ class Deployment(db.Model):
         return f'<Deployment app={self.app_id} v{self.version} status={self.status}>'
 
 
-class DeploymentDiff(db.Model):
+class DeploymentDiff(JsonColumnMixin, db.Model):
     """Stores diff information between deployments."""
     __tablename__ = 'deployment_diffs'
 
     id = db.Column(db.Integer, primary_key=True)
-    deployment_id = db.Column(db.Integer, db.ForeignKey('deployments.id'), nullable=False)
-    previous_deployment_id = db.Column(db.Integer, db.ForeignKey('deployments.id'), nullable=True)
+    deployment_id = db.Column(db.Integer, db.ForeignKey('deployments.id'), nullable=False, index=True)
+    previous_deployment_id = db.Column(db.Integer, db.ForeignKey('deployments.id'), nullable=True, index=True)
 
     # Diff content (JSON)
     files_added = db.Column(db.Text, default='[]')
@@ -200,9 +208,9 @@ class DeploymentDiff(db.Model):
             'id': self.id,
             'deployment_id': self.deployment_id,
             'previous_deployment_id': self.previous_deployment_id,
-            'files_added': json.loads(self.files_added) if self.files_added else [],
-            'files_removed': json.loads(self.files_removed) if self.files_removed else [],
-            'files_modified': json.loads(self.files_modified) if self.files_modified else [],
+            'files_added': self._json_read('files_added', []),
+            'files_removed': self._json_read('files_removed', []),
+            'files_modified': self._json_read('files_modified', []),
             'additions': self.additions,
             'deletions': self.deletions,
             'created_at': self.created_at.isoformat() if self.created_at else None

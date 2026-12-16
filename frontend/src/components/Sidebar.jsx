@@ -1,330 +1,570 @@
-import React, { useState, useEffect, useRef } from 'react';
-import { NavLink, useNavigate } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
-import { useTheme } from '../contexts/ThemeContext';
-import { Star, Settings, LogOut, Sun, Moon, Monitor, ChevronRight, ChevronUp } from 'lucide-react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
+import { NavLink, useNavigate, useLocation } from 'react-router-dom';
+import { useAuth } from '../contexts/useAuth.js';
+import { useTheme } from '../contexts/useTheme.js';
+import { useLayout } from '../contexts/useLayout.js';
+import { Star, Settings, LogOut, Sun, Moon, Monitor, ChevronRight, ChevronUp, Layers, Palette, PanelLeft, PanelLeftClose, PanelTop, X, Server } from 'lucide-react';
 import { api } from '../services/api';
-import ServerKitLogo from '../assets/ServerKitLogo.svg';
+import { SIDEBAR_CATEGORIES, SIDEBAR_CATEGORY_LABELS, getHiddenItemIds, getVisibleItems, applyWorkspaceNavPermissions } from './sidebarItems';
+import { useTranslation } from 'react-i18next';
+import useLabel from '../i18n/labels';
+import { useContributions } from '../plugins/contributions';
+import { sanitizeSvgInner } from '../utils/sanitizeSvg';
+import useModules from '../hooks/useModules';
+import useDevMode from '../hooks/useDevMode';
+import { useManagedProfile } from '../contexts/useManagedProfile';
+import QuickCreate from './QuickCreate';
+import { useWorkspace } from '../contexts/useWorkspace.js';
+import { Button as SharedButton } from '@/components/ui/button';
 
-const Sidebar = () => {
-    const { user, logout } = useAuth();
-    const { theme, resolvedTheme, setTheme } = useTheme();
+const Sidebar = ({ mobileOpen = false, isMobile = false, onMobileClose = () => {} }) => {
+    const { t } = useTranslation();
+    const label = useLabel();
+    const { user, logout, hasPermission } = useAuth();
+    const { theme, setTheme, whiteLabel } = useTheme();
+    const { layout, setLayout } = useLayout();
+    const { activeWorkspace } = useWorkspace();
     const navigate = useNavigate();
-    const [starAnimating, setStarAnimating] = useState(false);
     const [menuOpen, setMenuOpen] = useState(false);
     const [wpInstalled, setWpInstalled] = useState(false);
+    const [gpuAvailable, setGpuAvailable] = useState(false);
     const menuRef = useRef(null);
+    const sidebarRef = useRef(null);
 
-    // Close menu when clicking outside
+    // When collapsed to a drawer and closed, take the whole subtree out of the
+    // tab order and the accessibility tree. `inert` is set imperatively so it
+    // works on React 18 (which doesn't forward the attribute).
     useEffect(() => {
-        if (!menuOpen) return;
+        const el = sidebarRef.current;
+        if (!el) return;
+        el.toggleAttribute('inert', isMobile && !mobileOpen);
+    }, [isMobile, mobileOpen]);
+
+    // Open drawer: focus the first control, trap Tab, close on Escape, and
+    // return focus to the menu toggle on close.
+    useEffect(() => {
+        if (!isMobile || !mobileOpen) return undefined;
+        const el = sidebarRef.current;
+        if (!el) return undefined;
+
+        const getFocusable = () => Array.from(
+            el.querySelectorAll(
+                'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+            )
+        ).filter((node) => node.offsetParent !== null);
+
+        const focusables = getFocusable();
+        (focusables[0] || el).focus();
+
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                e.preventDefault();
+                onMobileClose();
+                return;
+            }
+            if (e.key !== 'Tab') return;
+            const items = getFocusable();
+            if (items.length === 0) return;
+            const first = items[0];
+            const last = items[items.length - 1];
+            if (e.shiftKey && document.activeElement === first) {
+                e.preventDefault();
+                last.focus();
+            } else if (!e.shiftKey && document.activeElement === last) {
+                e.preventDefault();
+                first.focus();
+            }
+        };
+
+        el.addEventListener('keydown', handleKeyDown);
+        return () => {
+            el.removeEventListener('keydown', handleKeyDown);
+            document.querySelector('.mobile-topbar__toggle')?.focus();
+        };
+    }, [isMobile, mobileOpen, onMobileClose]);
+
+    // Close the user menu on outside click or Escape; return focus to the
+    // trigger when Escape dismisses it.
+    useEffect(() => {
+        if (!menuOpen) return undefined;
         const handleClickOutside = (e) => {
             if (menuRef.current && !menuRef.current.contains(e.target)) {
                 setMenuOpen(false);
             }
         };
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape') {
+                setMenuOpen(false);
+                menuRef.current?.querySelector('.user-mini')?.focus();
+            }
+        };
         document.addEventListener('mousedown', handleClickOutside);
-        return () => document.removeEventListener('mousedown', handleClickOutside);
+        document.addEventListener('keydown', handleKeyDown);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+            document.removeEventListener('keydown', handleKeyDown);
+        };
     }, [menuOpen]);
 
-    // Check if WordPress is installed
+    const { nav: pluginNav, tabs: pluginTabs } = useContributions();
+
+    // Runtime conditions are probed ONLY when a contributed nav item actually
+    // asks for one. These two probes used to fire unconditionally on every app
+    // load, and both endpoints belong to extensions — /gpu/ to serverkit-gpu,
+    // /wordpress/standalone/status to serverkit-wordpress. With the extension
+    // absent the route is not registered, so the call is a guaranteed 404 that
+    // cannot change a single rendered pixel: the only manifest declaring
+    // `requiresCondition: "gpuAvailable"` ships with the GPU extension itself,
+    // so when it is gone nothing reads the answer.
+    //
+    // They were not free. In dev the API shares the browser's 6-connection
+    // HTTP/1.1 pool with Vite's module graph, so two doomed requests hold a
+    // third of the page's connection budget for their entire lifetime.
+    const needsGpu = (pluginNav || []).some((i) => i?.requiresCondition === 'gpuAvailable');
+    const needsWp = (pluginNav || []).some((i) => i?.requiresCondition === 'wpInstalled');
+
     useEffect(() => {
+        if (!needsWp) { setWpInstalled(false); return; }
         api.getWordPressStatus()
             .then(data => setWpInstalled(!!data?.installed))
             .catch(() => setWpInstalled(false));
-    }, []);
+    }, [needsWp]);
 
     useEffect(() => {
-        let playCount = 0;
-        let timeoutId;
+        if (!needsGpu) { setGpuAvailable(false); return; }
+        api.getGpuInfo()
+            .then(data => setGpuAvailable(!!data?.available))
+            .catch(() => setGpuAvailable(false));
+    }, [needsGpu]);
 
-        const triggerAnimation = () => {
-            setStarAnimating(true);
-            setTimeout(() => setStarAnimating(false), 1500);
-            playCount++;
-        };
+    // Feature-module toggles (WordPress; Email is now an extension). Default to
+    // enabled until the shared module state loads so items never flicker/hide.
+    const { isEnabled: isModuleEnabled } = useModules();
+    const wordpressEnabled = isModuleEnabled('wordpress');
 
-        const scheduleNext = () => {
-            // Each time it plays, the next interval gets longer
-            // 1st: 8-11 min, 2nd: 16-22 min, 3rd: 24-33 min, etc.
-            const multiplier = playCount + 1;
-            const minMinutes = 8 * multiplier;
-            const maxMinutes = 11 * multiplier;
-            const delay = (Math.random() * (maxMinutes - minMinutes) + minMinutes) * 60 * 1000;
+    // Developer-only items (Test Sandbox) — same source the route guard reads.
+    const devMode = useDevMode();
 
-            timeoutId = setTimeout(() => {
-                triggerAnimation();
-                scheduleNext();
-            }, delay);
-        };
+    // Sidebar items ServerKit Cloud holds under the managed profile.
+    const { hiddenSidebarIds: managedHidden } = useManagedProfile();
 
-        // First play after 1 minute
-        const initialDelay = setTimeout(() => {
-            triggerAnimation();
-            scheduleNext();
-        }, 60000);
+    const conditions = { wpInstalled, gpuAvailable, wordpressEnabled, devMode };
+    const [manualExpanded, setManualExpanded] = useState({});
+    const [autoExpanded, setAutoExpanded] = useState(null);
+    const location = useLocation();
 
-        return () => {
-            clearTimeout(initialDelay);
-            clearTimeout(timeoutId);
-        };
-    }, []);
+    const toggleExpand = (itemId) => {
+        const currentlyExpanded = manualExpanded[itemId] ?? (autoExpanded === itemId);
+        setManualExpanded(prev => ({ ...prev, [itemId]: !currentlyExpanded }));
+    };
+
+    const visibleItems = useMemo(() => {
+        const core = getVisibleItems(user?.sidebar_config);
+        const hiddenIds = getHiddenItemIds(user?.sidebar_config);
+        // Merge contributed nav items, dedup by id (core wins). Plugins
+        // can claim a category; default to 'system' so they always land
+        // somewhere visible.
+        const existingIds = new Set(core.map((i) => i.id));
+        const fromPlugins = (pluginNav || [])
+            .filter((item) => (
+                item && item.id && item.route
+                && !existingIds.has(item.id)
+                && !hiddenIds.has(item.id)
+            ))
+            .map((item) => ({
+                ...item,
+                category: item.category || 'system',
+            }));
+        // Top-level items can gate on a runtime condition (e.g. GPU Monitor
+        // only when a GPU is present, the Email/WordPress modules being
+        // enabled, or dev-only tooling), mirroring sub-item requiresCondition.
+        const conds = { wpInstalled, gpuAvailable, wordpressEnabled, devMode };
+        let items = [...core, ...fromPlugins].filter(
+            (item) => !item.requiresCondition || conds[item.requiresCondition]
+        );
+        // Per-user feature permissions: a user whose files.read is revoked
+        // (custom permissions override the role template) gets 403s from every
+        // /api/v1/files endpoint, so don't surface the File Manager at all.
+        if (!hasPermission('files', 'read')) {
+            items = items.filter((item) => item.id !== 'files');
+        }
+        // Extension-contributed tab-group tabs (#43) keep the host group's
+        // sidebar item lit on extension-owned tab routes (group id == sidebar
+        // item id) — the core matchPrefixes only cover the group's own tabs.
+        const tabPrefixes = {};
+        for (const t of (pluginTabs || [])) {
+            if (!t || !t.group || !t.to) continue;
+            (tabPrefixes[t.group] = tabPrefixes[t.group] || []).push(t.to);
+        }
+        items = items.map((item) => (
+            tabPrefixes[item.id]
+                ? { ...item, matchPrefixes: [...(item.matchPrefixes || []), ...tabPrefixes[item.id]] }
+                : item
+        ));
+        // Apply workspace-level nav permissions if an active workspace is set
+        // and it defines a nav map. This lets a workspace restrict which sidebar
+        // items its members see based on their effective workspace role.
+        items = applyWorkspaceNavPermissions(items, activeWorkspace, user);
+        // The managed profile: capabilities ServerKit Cloud holds
+        // remove their sidebar items from every preset, the same way a
+        // workspace nav map removes them.
+        if (managedHidden.size > 0) {
+            items = items.filter((item) => !managedHidden.has(item.id));
+        }
+        return items;
+    }, [pluginNav, pluginTabs, wpInstalled, gpuAvailable, wordpressEnabled, devMode, user, hasPermission, activeWorkspace, managedHidden]);
+
+    // Group visible items by category
+    const groupedItems = useMemo(() => {
+        const groups = {};
+        for (const cat of SIDEBAR_CATEGORIES) {
+            const items = visibleItems.filter(item => item.category === cat);
+            if (items.length > 0) {
+                groups[cat] = items;
+            }
+        }
+        return groups;
+    }, [visibleItems]);
+
+    // Auto-expand the active parent (or parent of active sub-item), auto-close others
+    useEffect(() => {
+        const path = location.pathname;
+        let activeParent = null;
+        for (const item of visibleItems) {
+            if (!item.subItems?.length) continue;
+            // Expand if on the parent route itself or any sub-item route
+            if (path === item.route || path.startsWith(item.route + '/') ||
+                item.subItems.some(sub => path === sub.route || path.startsWith(sub.route + '/'))) {
+                activeParent = item.id;
+                break;
+            }
+        }
+        setAutoExpanded(activeParent);
+        setManualExpanded({});
+    }, [location.pathname, visibleItems]);
+
+    const renderNavItem = (item) => {
+        const hasChildren = item.subItems && item.subItems.length > 0;
+        // Show expanded if manually toggled OR auto-expanded by active route
+        const isExpanded = manualExpanded[item.id] ?? (autoExpanded === item.id);
+        const visibleSubs = hasChildren
+            ? item.subItems.filter(sub => !sub.requiresCondition || conditions[sub.requiresCondition])
+            : [];
+        // Items can claim extra active paths (e.g. Servers stays lit across its
+        // Agent Fleet / Fleet Monitor / Cloud / Config Templates tabs) so the
+        // highlight doesn't drop when a sub-tab lives on its own route.
+        const groupActive = item.matchPrefixes?.some(
+            (p) => location.pathname === p || location.pathname.startsWith(p + '/')
+        );
+
+        return (
+            <React.Fragment key={item.id}>
+                <div className={`nav-item-row ${hasChildren ? 'has-children' : ''}`}>
+                    <NavLink
+                        to={item.route}
+                        className={({ isActive }) => `nav-item ${isActive || groupActive ? 'active' : ''}`}
+                        end={item.end || hasChildren}
+                    >
+                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            aria-hidden="true" focusable="false"
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvgInner(item.icon) }}
+                        />
+                        {label(item)}
+                    </NavLink>
+                    {visibleSubs.length > 0 && (
+                        <SharedButton variant="unstyled"
+                            type="button"
+                            className={`nav-expand-btn ${isExpanded ? 'expanded' : ''}`}
+                            aria-expanded={isExpanded}
+                            aria-label={isExpanded
+                                ? t('nav.collapseGroup', 'Collapse {{group}}', { group: label(item) })
+                                : t('nav.expandGroup', 'Expand {{group}}', { group: label(item) })}
+                            onClick={(e) => { e.stopPropagation(); toggleExpand(item.id); }}
+                        >
+                            <ChevronRight size={14} aria-hidden="true" />
+                        </SharedButton>
+                    )}
+                </div>
+                {isExpanded && visibleSubs.map(sub => (
+                    <NavLink
+                        key={sub.id}
+                        to={sub.route}
+                        className={({ isActive }) => `nav-item nav-sub-item ${isActive ? 'active' : ''}`}
+                    >
+                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+                            aria-hidden="true" focusable="false"
+                            dangerouslySetInnerHTML={{ __html: sanitizeSvgInner(sub.icon) }}
+                        />
+                        {label(sub)}
+                    </NavLink>
+                ))}
+            </React.Fragment>
+        );
+    };
 
     return (
-        <aside className="sidebar">
-            <div className="brand-section">
-                <div className="brand-logo">
-                    <img src={ServerKitLogo} alt="ServerKit" width="42" height="42" />
-                </div>
-                <span className="brand-text">ServerKit</span>
-                <a
-                    href="https://github.com/jhd3197/ServerKit"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className={`brand-star ${starAnimating ? 'animating' : ''}`}
-                    title="Star on GitHub"
+        <aside
+            ref={sidebarRef}
+            id="primary-navigation"
+            className={`sidebar${mobileOpen ? ' sidebar--mobile-open' : ''}`}
+            aria-label={t('nav.mainNavigation', 'Main navigation')}
+        >
+            {isMobile && (
+                <SharedButton variant="unstyled"
+                    type="button"
+                    className="sidebar__close"
+                    aria-label={t('nav.closeMenu', 'Close navigation menu')}
+                    onClick={onMobileClose}
                 >
-                    <Star size={14} />
-                    <span className="star-particles">
-                        <span></span><span></span><span></span><span></span><span></span><span></span>
-                    </span>
-                    <span className="star-ring"></span>
-                    <span className="star-ring ring-2"></span>
-                    <span className="star-ring ring-3"></span>
-                    <span className="star-tooltip">Star us!</span>
-                </a>
-            </div>
+                    <X size={20} aria-hidden="true" />
+                </SharedButton>
+            )}
+            {whiteLabel.enabled ? (
+                <div className="brand-section brand-section--custom">
+                    {whiteLabel.mode === 'image_full' ? (
+                        <div className="brand-custom-banner">
+                            {whiteLabel.logoData ? (
+                                <img src={whiteLabel.logoData} alt={whiteLabel.brandName || t('nav.brand', 'Brand')} />
+                            ) : (
+                                <Layers size={32} />
+                            )}
+                        </div>
+                    ) : whiteLabel.mode === 'text_only' ? (
+                        <span className="brand-custom-text">
+                            {whiteLabel.brandName || t('nav.brandFallback', 'Brand')}
+                        </span>
+                    ) : (
+                        <>
+                            <div className="brand-custom-logo">
+                                {whiteLabel.logoData ? (
+                                    <img src={whiteLabel.logoData} alt={whiteLabel.brandName || t('nav.brand', 'Brand')} />
+                                ) : (
+                                    <Layers size={20} />
+                                )}
+                            </div>
+                            <span className="brand-custom-text">
+                                {whiteLabel.brandName || t('nav.brandFallback', 'Brand')}
+                            </span>
+                            </>
+                        )}
+                    <QuickCreate variant="header" />
+                </div>
+            ) : (
+                <div className="brand-section">
+                    <div className="brand-logo">
+                        <Server size={19} strokeWidth={2} aria-hidden="true" />
+                    </div>
+                    <span className="brand-text">{t('common.labels.serverKit', 'ServerKit')}</span>
+                    <a
+                        href="https://github.com/jhd3197/ServerKit"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="brand-star"
+                        aria-label={t('nav.starOnGithubLong', 'Star ServerKit on GitHub')}
+                        title={t('nav.starOnGithub', 'Star on GitHub')}
+                    >
+                        <Star size={14} aria-hidden="true" />
+                    </a>
+                    <QuickCreate variant="header" />
+                </div>
+            )}
 
             <div className="nav-scroll">
-                <div className="nav-category">Overview</div>
-                <nav className="nav">
-                    <NavLink to="/" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`} end>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <rect x="3" y="3" width="7" height="7"/>
-                            <rect x="14" y="3" width="7" height="7"/>
-                            <rect x="14" y="14" width="7" height="7"/>
-                            <rect x="3" y="14" width="7" height="7"/>
-                        </svg>
-                        Dashboard
-                    </NavLink>
-                </nav>
-
-                <div className="nav-category">Infrastructure</div>
-                <nav className="nav">
-                    <NavLink to="/servers" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <rect x="2" y="2" width="20" height="8" rx="2" ry="2"/>
-                            <rect x="2" y="14" width="20" height="8" rx="2" ry="2"/>
-                            <line x1="6" y1="6" x2="6.01" y2="6"/>
-                            <line x1="6" y1="18" x2="6.01" y2="18"/>
-                        </svg>
-                        Servers
-                    </NavLink>
-                    <NavLink to="/domains" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <circle cx="12" cy="12" r="10"/>
-                            <line x1="2" y1="12" x2="22" y2="12"/>
-                            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-                        </svg>
-                        Domains & Sites
-                    </NavLink>
-                    <NavLink to="/apps" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/>
-                            <polyline points="3.27 6.96 12 12.01 20.73 6.96"/>
-                            <line x1="12" y1="22.08" x2="12" y2="12"/>
-                        </svg>
-                        Applications
-                    </NavLink>
-                    <NavLink to="/wordpress" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <circle cx="12" cy="12" r="10"/>
-                            <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
-                            <path d="M3.5 9h17M3.5 15h17"/>
-                        </svg>
-                        WordPress
-                    </NavLink>
-                    {wpInstalled && (
-                        <NavLink to="/wordpress/projects" className={({ isActive }) => `nav-item nav-sub-item ${isActive ? 'active' : ''}`}>
-                            <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                                <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                            </svg>
-                            Pipeline
-                        </NavLink>
-                    )}
-                    <NavLink to="/templates" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <rect x="3" y="3" width="7" height="9"/>
-                            <rect x="14" y="3" width="7" height="5"/>
-                            <rect x="14" y="12" width="7" height="9"/>
-                            <rect x="3" y="16" width="7" height="5"/>
-                        </svg>
-                        Templates
-                    </NavLink>
-                    <NavLink to="/workflow" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <circle cx="18" cy="5" r="3"/>
-                            <circle cx="6" cy="12" r="3"/>
-                            <circle cx="18" cy="19" r="3"/>
-                            <path d="M8.59 13.51l6.83 3.98"/>
-                            <path d="M15.41 6.51l-6.82 3.98"/>
-                        </svg>
-                        Workflow Builder
-                    </NavLink>
-                    <NavLink to="/databases" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <ellipse cx="12" cy="5" rx="9" ry="3"/>
-                            <path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/>
-                            <path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/>
-                        </svg>
-                        Databases
-                    </NavLink>
-                    <NavLink to="/ssl" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-                            <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-                        </svg>
-                        SSL Certificates
-                    </NavLink>
-                    <NavLink to="/docker" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <rect x="2" y="7" width="6" height="6" rx="1"/>
-                            <rect x="9" y="7" width="6" height="6" rx="1"/>
-                            <rect x="16" y="7" width="6" height="6" rx="1"/>
-                            <rect x="2" y="14" width="6" height="6" rx="1"/>
-                            <rect x="9" y="14" width="6" height="6" rx="1"/>
-                        </svg>
-                        Docker
-                    </NavLink>
-                    <NavLink to="/git" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <circle cx="18" cy="18" r="3"/>
-                            <circle cx="6" cy="6" r="3"/>
-                            <path d="M6 21V9a9 9 0 0 0 9 9"/>
-                        </svg>
-                        Git
-                    </NavLink>
-                </nav>
-
-                <div className="nav-category">Operations</div>
-                <nav className="nav">
-                    <NavLink to="/files" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
-                        </svg>
-                        File Manager
-                    </NavLink>
-                    <NavLink to="/ftp" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                            <polyline points="17 8 12 3 7 8"/>
-                            <line x1="12" y1="3" x2="12" y2="15"/>
-                        </svg>
-                        FTP Server
-                    </NavLink>
-                    <NavLink to="/monitoring" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M22 12h-4l-3 9L9 3l-3 9H2"/>
-                        </svg>
-                        Monitoring
-                    </NavLink>
-                    <NavLink to="/backups" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                            <polyline points="7 10 12 15 17 10"/>
-                            <line x1="12" y1="15" x2="12" y2="3"/>
-                        </svg>
-                        Backups
-                    </NavLink>
-                    <NavLink to="/cron" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <circle cx="12" cy="12" r="10"/>
-                            <polyline points="12 6 12 12 16 14"/>
-                        </svg>
-                        Cron Jobs
-                    </NavLink>
-                    <NavLink to="/security" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
-                            <path d="M12 8v4m0 4h.01"/>
-                        </svg>
-                        Security
-                    </NavLink>
-                </nav>
-
-                <div className="nav-category">System</div>
-                <nav className="nav">
-                    <NavLink to="/terminal" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M4 17l6-6-6-6M12 19h8"/>
-                        </svg>
-                        Terminal / Logs
-                    </NavLink>
-                    <NavLink to="/downloads" className={({ isActive }) => `nav-item ${isActive ? 'active' : ''}`}>
-                        <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
-                            <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                            <polyline points="7 10 12 15 17 10"/>
-                            <line x1="12" y1="15" x2="12" y2="3"/>
-                        </svg>
-                        Downloads
-                    </NavLink>
-                </nav>
+                {SIDEBAR_CATEGORIES.map(cat => {
+                    const items = groupedItems[cat];
+                    if (!items) return null;
+                    return (
+                        <React.Fragment key={cat}>
+                            <div className="nav-category">{label(SIDEBAR_CATEGORY_LABELS[cat])}</div>
+                            <nav className="nav">
+                                {items.map(renderNavItem)}
+                            </nav>
+                        </React.Fragment>
+                    );
+                })}
             </div>
+
+            {devMode && (
+                <>
+                    <div className="nav-category nav-category--dev">{t('nav.devTools', 'Dev tools')}</div>
+                    <nav className="nav">
+                        {import.meta.env.DEV && (
+                            <>
+                                <NavLink
+                                    to="/app-map"
+                                    className={({ isActive }) => `nav-item nav-item--dev ${isActive ? 'active' : ''}`}
+                                >
+                                    <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <polygon points="1 6 1 22 8 18 16 22 23 18 23 2 16 6 8 2 1 6"/>
+                                        <line x1="8" y1="2" x2="8" y2="18"/>
+                                        <line x1="16" y1="6" x2="16" y2="22"/>
+                                    </svg>
+                                    {t('nav.appMap', 'App map')}
+                                </NavLink>
+                                <NavLink
+                                    to="/documentation"
+                                    className={({ isActive }) => `nav-item nav-item--dev ${isActive ? 'active' : ''}`}
+                                >
+                                    <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                        <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/>
+                                        <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/>
+                                    </svg>
+                                    {t('nav.documentation', 'Documentation')}
+                                </NavLink>
+                                <NavLink
+                                    to="/style-guide"
+                                    className={({ isActive }) => `nav-item nav-item--dev ${isActive ? 'active' : ''}`}
+                                >
+                                    <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                                        <circle cx="13.5" cy="6.5" r="2.5"/><path d="M17 2H7a5 5 0 0 0-5 5v10a5 5 0 0 0 5 5h10a5 5 0 0 0 5-5V7a5 5 0 0 0-5-5z"/><path d="M9.5 14.5l-3 3"/><path d="M14.5 9.5l3-3"/>
+                                    </svg>
+                                    {t('nav.styleGuide', 'Style guide')}
+                                </NavLink>
+                            </>
+                        )}
+                        {/* Test Sandbox is developer tooling, not an operator
+                            surface: shown in dev builds and to admins with Site
+                            Settings → Developer mode on — same useDevMode flag
+                            the route guard reads. */}
+                        <NavLink
+                            to="/test-sandbox"
+                            className={({ isActive }) => `nav-item nav-item--dev ${isActive ? 'active' : ''}`}
+                        >
+                            <svg className="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                                <path d="M10 2v7.527a2 2 0 0 1-.211.896L4.72 20.55a1 1 0 0 0 .9 1.45h12.76a1 1 0 0 0 .9-1.45l-5.069-10.127A2 2 0 0 1 14 9.527V2"/><path d="M8.5 2h7"/><path d="M7 16h10"/>
+                            </svg>
+                            {t('nav.testSandbox', 'Test sandbox')}
+                        </NavLink>
+                    </nav>
+                </>
+            )}
 
             <div className="sidebar-footer" ref={menuRef}>
                 {menuOpen && (
-                    <div className="user-context-menu">
+                    <div className="user-context-menu" id="user-context-menu" aria-label={t('nav.accountMenu', 'Account and settings')}>
                         <div className="context-menu-section">
-                            <div className="context-menu-label">Theme</div>
-                            <div className="theme-switcher">
-                                <button
+                            <div className="context-menu-label" id="theme-switcher-label">{t('nav.theme', 'Theme')}</div>
+                            <div className="theme-switcher" role="group" aria-labelledby="theme-switcher-label">
+                                <SharedButton variant="unstyled"
+                                    type="button"
                                     className={`theme-btn ${theme === 'dark' ? 'active' : ''}`}
                                     onClick={() => setTheme('dark')}
-                                    title="Dark"
+                                    aria-label={t('nav.themeDarkLong', 'Dark theme')}
+                                    aria-pressed={theme === 'dark'}
+                                    title={t('nav.themeDark', 'Dark')}
                                 >
-                                    <Moon size={14} />
-                                </button>
-                                <button
+                                    <Moon size={14} aria-hidden="true" />
+                                </SharedButton>
+                                <SharedButton variant="unstyled"
+                                    type="button"
                                     className={`theme-btn ${theme === 'light' ? 'active' : ''}`}
                                     onClick={() => setTheme('light')}
-                                    title="Light"
+                                    aria-label={t('nav.themeLightLong', 'Light theme')}
+                                    aria-pressed={theme === 'light'}
+                                    title={t('nav.themeLight', 'Light')}
                                 >
-                                    <Sun size={14} />
-                                </button>
-                                <button
+                                    <Sun size={14} aria-hidden="true" />
+                                </SharedButton>
+                                <SharedButton variant="unstyled"
+                                    type="button"
                                     className={`theme-btn ${theme === 'system' ? 'active' : ''}`}
                                     onClick={() => setTheme('system')}
-                                    title="System"
+                                    aria-label={t('nav.themeSystemLong', 'System theme')}
+                                    aria-pressed={theme === 'system'}
+                                    title={t('nav.themeSystem', 'System')}
                                 >
-                                    <Monitor size={14} />
-                                </button>
+                                    <Monitor size={14} aria-hidden="true" />
+                                </SharedButton>
+                            </div>
+                        </div>
+                        <div className="context-menu-section">
+                            <div className="context-menu-label" id="layout-switcher-label">{t('nav.layout', 'Layout')}</div>
+                            <div className="theme-switcher" role="group" aria-labelledby="layout-switcher-label">
+                                <SharedButton variant="unstyled"
+                                    type="button"
+                                    className={`theme-btn ${layout === 'sidebar' ? 'active' : ''}`}
+                                    onClick={() => setLayout('sidebar')}
+                                    aria-label={t('nav.layoutSidebarLong', 'Sidebar layout')}
+                                    aria-pressed={layout === 'sidebar'}
+                                    title={t('nav.layoutSidebar', 'Sidebar')}
+                                >
+                                    <PanelLeft size={14} aria-hidden="true" />
+                                </SharedButton>
+                                <SharedButton variant="unstyled"
+                                    type="button"
+                                    className={`theme-btn ${layout === 'rail' ? 'active' : ''}`}
+                                    onClick={() => setLayout('rail')}
+                                    aria-label={t('nav.layoutCompactLong', 'Compact rail layout')}
+                                    aria-pressed={layout === 'rail'}
+                                    title={t('nav.layoutCompact', 'Compact')}
+                                >
+                                    <PanelLeftClose size={14} aria-hidden="true" />
+                                </SharedButton>
+                                <SharedButton variant="unstyled"
+                                    type="button"
+                                    className={`theme-btn ${layout === 'topbar' ? 'active' : ''}`}
+                                    onClick={() => setLayout('topbar')}
+                                    aria-label={t('nav.layoutTopbarLong', 'Top bar layout')}
+                                    aria-pressed={layout === 'topbar'}
+                                    title={t('nav.layoutTopbar', 'Top bar')}
+                                >
+                                    <PanelTop size={14} aria-hidden="true" />
+                                </SharedButton>
                             </div>
                         </div>
                         <div className="context-menu-divider" />
-                        <button
+                        <SharedButton variant="unstyled"
+                            type="button"
+                            className="context-menu-item"
+                            onClick={() => { navigate('/settings/appearance'); setMenuOpen(false); }}
+                        >
+                            <Palette size={15} aria-hidden="true" />
+                            {t('nav.appearance', 'Appearance')}
+                            <ChevronRight size={14} className="context-menu-arrow" aria-hidden="true" />
+                        </SharedButton>
+                        <SharedButton variant="unstyled"
+                            type="button"
+                            className="context-menu-item"
+                            onClick={() => { navigate('/settings/sidebar'); setMenuOpen(false); }}
+                        >
+                            <PanelLeft size={15} aria-hidden="true" />
+                            {t('nav.customizeSidebar', 'Customize sidebar')}
+                            <ChevronRight size={14} className="context-menu-arrow" aria-hidden="true" />
+                        </SharedButton>
+                        <SharedButton variant="unstyled"
+                            type="button"
                             className="context-menu-item"
                             onClick={() => { navigate('/settings'); setMenuOpen(false); }}
                         >
-                            <Settings size={15} />
-                            Settings
-                            <ChevronRight size={14} className="context-menu-arrow" />
-                        </button>
+                            <Settings size={15} aria-hidden="true" />
+                            {t('nav.allSettings', 'All settings')}
+                            <ChevronRight size={14} className="context-menu-arrow" aria-hidden="true" />
+                        </SharedButton>
                         <div className="context-menu-divider" />
-                        <button className="context-menu-item danger" onClick={logout}>
-                            <LogOut size={15} />
-                            Log out
-                        </button>
+                        <SharedButton variant="unstyled" type="button" className="context-menu-item danger" onClick={logout}>
+                            <LogOut size={15} aria-hidden="true" />
+                            {t('common.actions.logOut', 'Sign out')}
+                        </SharedButton>
                     </div>
                 )}
-                <div className="user-mini" onClick={() => setMenuOpen(!menuOpen)}>
-                    <div className="user-avatar">
-                        {user?.username?.charAt(0).toUpperCase() || 'U'}
-                    </div>
-                    <div className="user-meta">
-                        <span className="user-handle">{user?.username || 'User'}</span>
-                        <span className="user-status">Online</span>
-                    </div>
-                    <ChevronUp size={14} className={`user-menu-arrow ${menuOpen ? 'open' : ''}`} />
+                <div className="sidebar-footer__row">
+                    <SharedButton variant="unstyled"
+                        type="button"
+                        className="user-mini"
+                        onClick={() => setMenuOpen(!menuOpen)}
+                        aria-haspopup="true"
+                        aria-expanded={menuOpen}
+                        aria-controls="user-context-menu"
+                    >
+                        <span className="user-avatar" aria-hidden="true">
+                            {user?.username?.charAt(0).toUpperCase() || 'U'}
+                        </span>
+                        <span className="user-meta">
+                            <span className="user-handle">{user?.username || t('nav.userFallback', 'User')}</span>
+                            <span className="user-status">{t('nav.online', 'Online')}</span>
+                        </span>
+                        <ChevronUp size={14} className={`user-menu-arrow ${menuOpen ? 'open' : ''}`} aria-hidden="true" />
+                    </SharedButton>
                 </div>
             </div>
         </aside>

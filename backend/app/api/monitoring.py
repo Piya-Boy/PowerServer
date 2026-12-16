@@ -1,23 +1,10 @@
 from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from app.models import User
+from flask_jwt_extended import jwt_required
+from app.middleware.rbac import admin_required
 from app.services.monitoring_service import MonitoringService
+from app.api._request import json_object
 
 monitoring_bp = Blueprint('monitoring', __name__)
-
-
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
 
 
 @monitoring_bp.route('/status', methods=['GET'])
@@ -54,7 +41,6 @@ def get_alert_history():
 
 
 @monitoring_bp.route('/alerts/history', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def clear_alert_history():
     """Clear alert history."""
@@ -63,7 +49,6 @@ def clear_alert_history():
 
 
 @monitoring_bp.route('/config', methods=['GET'])
-@jwt_required()
 @admin_required
 def get_config():
     """Get monitoring configuration."""
@@ -75,17 +60,19 @@ def get_config():
 
 
 @monitoring_bp.route('/config', methods=['PUT'])
-@jwt_required()
 @admin_required
 def update_config():
     """Update monitoring configuration."""
-    data = request.get_json()
+    data = json_object()
     if not data:
         return jsonify({'error': 'No data provided'}), 400
 
     current_config = MonitoringService.get_config()
 
     # Update config with new values
+    if 'enabled' in data:
+        current_config['enabled'] = bool(data['enabled'])
+
     if 'thresholds' in data:
         current_config['thresholds'] = {**current_config.get('thresholds', {}), **data['thresholds']}
 
@@ -118,11 +105,10 @@ def get_thresholds():
 
 
 @monitoring_bp.route('/thresholds', methods=['PUT'])
-@jwt_required()
 @admin_required
 def update_thresholds():
     """Update alert thresholds."""
-    data = request.get_json()
+    data = json_object()
     if not data:
         return jsonify({'error': 'No data provided'}), 400
 
@@ -131,7 +117,6 @@ def update_thresholds():
 
 
 @monitoring_bp.route('/start', methods=['POST'])
-@jwt_required()
 @admin_required
 def start_monitoring():
     """Start background monitoring."""
@@ -140,7 +125,6 @@ def start_monitoring():
 
 
 @monitoring_bp.route('/stop', methods=['POST'])
-@jwt_required()
 @admin_required
 def stop_monitoring():
     """Stop background monitoring."""
@@ -149,7 +133,6 @@ def stop_monitoring():
 
 
 @monitoring_bp.route('/test/email', methods=['POST'])
-@jwt_required()
 @admin_required
 def test_email_alert():
     """Send a test email alert."""
@@ -165,7 +148,6 @@ def test_email_alert():
 
 
 @monitoring_bp.route('/test/webhook', methods=['POST'])
-@jwt_required()
 @admin_required
 def test_webhook_alert():
     """Send a test webhook alert."""

@@ -1,30 +1,47 @@
 """
-Security Service
+Security Service — the lean core baseline.
 
-Handles security scanning and monitoring:
-- ClamAV malware scanning
-- File integrity monitoring
-- Suspicious activity detection
-- Integration with notification system for alerts
+What stays here works on every box with zero host packages: the shared
+security config, legacy file-integrity monitoring, suspicious-activity /
+event surfaces, SSH keys, IP allow/block lists, the security audit, and the
+scan/alert logs + notification helpers the extensions also write through.
+
+The install-gated tools were extracted to installable extensions:
+ClamAV/YARA scanning and quarantine →
+serverkit-clamav, fail2ban management → serverkit-fail2ban (status probing
+lives on core ``Fail2banJailService``), Lynis → serverkit-lynis,
+unattended-upgrades → serverkit-auto-updates, container CVE/SBOM scanning →
+serverkit-image-scan.
 """
 
 import os
+import re
 import json
-import subprocess
+import shlex
 import hashlib
-import threading
-import time
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional
-from pathlib import Path
 
 from .notification_service import NotificationService
 from app import paths
+from app.utils.config_store import load_json_config, save_json_config
 from app.utils.system import (
     PackageManager,
-    ServiceControl,
+    run_checked,
     run_privileged,
 )
+
+# The two stamps an auth log line starts with. RFC 3339 is rsyslog's
+# high-precision format, the default on recent Ubuntu releases:
+# "2026-10-22T09:15:02.123456+02:00". The traditional BSD stamp, still written
+# on Debian and the RHEL family and by syslog-ng, is local time with no year:
+# "Oct  2 09:15:02". Its month names are English whatever the locale, so they
+# are matched by hand rather than through strptime's %b.
+_RFC3339_STAMP_RE = re.compile(r'^(\d{4}-\d{2}-\d{2}T\S+)\s')
+_BSD_STAMP_RE = re.compile(r'^([A-Z][a-z]{2}) {1,2}(\d{1,2}) (\d{2}):(\d{2}):(\d{2})\s')
+_SYSLOG_MONTHS = {m: i for i, m in enumerate(
+    ('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+     'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'), start=1)}
 
 
 class SecurityService:
@@ -35,6 +52,8 @@ class SecurityService:
     INTEGRITY_DB = os.path.join(CONFIG_DIR, 'file_integrity.json')
     SCAN_LOG = os.path.join(paths.SERVERKIT_LOG_DIR, 'security_scans.log')
     ALERTS_LOG = os.path.join(paths.SERVERKIT_LOG_DIR, 'security_alerts.log')
+    # Where sshd/PAM failures land: Debian family, then the RHEL family.
+    AUTH_LOGS = ('/var/log/auth.log', '/var/log/secure')
 
     # Scan status tracking
     _current_scan = None
@@ -43,14 +62,7 @@ class SecurityService:
     @classmethod
     def get_config(cls) -> Dict:
         """Get security configuration."""
-        if os.path.exists(cls.SECURITY_CONFIG):
-            try:
-                with open(cls.SECURITY_CONFIG, 'r') as f:
-                    return json.load(f)
-            except Exception:
-                pass
-
-        return {
+        return load_json_config(cls.SECURITY_CONFIG, {
             'clamav': {
                 'enabled': True,
                 'scan_paths': ['/var/www', '/home'],
@@ -83,365 +95,13 @@ class SecurityService:
                 'on_suspicious_activity': True,
                 'severity': 'critical'
             }
-        }
+        })
 
     @classmethod
     def save_config(cls, config: Dict) -> Dict:
         """Save security configuration."""
-        try:
-            os.makedirs(cls.CONFIG_DIR, exist_ok=True)
-            with open(cls.SECURITY_CONFIG, 'w') as f:
-                json.dump(config, f, indent=2)
-            return {'success': True, 'message': 'Configuration saved'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
+        return save_json_config(cls.SECURITY_CONFIG, config)
 
-    # ==========================================
-    # CLAMAV INTEGRATION
-    # ==========================================
-    @classmethod
-    def get_clamav_status(cls) -> Dict:
-        """Get ClamAV installation and service status."""
-        result = {
-            'installed': False,
-            'service_running': False,
-            'version': None,
-            'database_version': None,
-            'last_update': None,
-            'definitions_count': None
-        }
-
-        # Check if ClamAV is installed
-        try:
-            version_output = subprocess.run(
-                ['clamscan', '--version'],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            if version_output.returncode == 0:
-                result['installed'] = True
-                result['version'] = version_output.stdout.strip()
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        # Check if clamd service is running
-        try:
-            result['service_running'] = ServiceControl.is_active('clamav-daemon')
-            if not result['service_running']:
-                # Try alternative service name
-                result['service_running'] = ServiceControl.is_active('clamd')
-        except Exception:
-            pass
-
-        # Get database info
-        try:
-            db_path = '/var/lib/clamav'
-            if os.path.exists(db_path):
-                for db_file in ['main.cvd', 'main.cld', 'daily.cvd', 'daily.cld']:
-                    full_path = os.path.join(db_path, db_file)
-                    if os.path.exists(full_path):
-                        stat = os.stat(full_path)
-                        result['last_update'] = datetime.fromtimestamp(stat.st_mtime).isoformat()
-                        break
-        except Exception:
-            pass
-
-        return result
-
-    @classmethod
-    def install_clamav(cls) -> Dict:
-        """Install ClamAV packages."""
-        try:
-            manager = PackageManager.detect()
-            if manager is None:
-                return {'success': False, 'error': 'Unsupported package manager'}
-
-            if manager == 'apt':
-                packages = ['clamav', 'clamav-daemon', 'clamav-freshclam']
-            else:
-                packages = ['clamav', 'clamd', 'clamav-update']
-
-            result = PackageManager.install(packages, timeout=300)
-
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr}
-
-            # Update virus definitions
-            cls.update_definitions()
-
-            return {'success': True, 'message': 'ClamAV installed successfully'}
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Installation timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def update_definitions(cls) -> Dict:
-        """Update ClamAV virus definitions."""
-        try:
-            # Stop freshclam if running to avoid conflicts
-            ServiceControl.stop('clamav-freshclam', timeout=10)
-
-            result = subprocess.run(
-                ['freshclam'],
-                capture_output=True,
-                text=True,
-                timeout=300
-            )
-
-            # Restart freshclam
-            ServiceControl.start('clamav-freshclam', timeout=10)
-
-            if result.returncode == 0:
-                return {'success': True, 'message': 'Definitions updated', 'output': result.stdout}
-
-            # Return code 1 might just mean "already up to date"
-            if 'up to date' in result.stdout.lower() or 'up to date' in result.stderr.lower():
-                return {'success': True, 'message': 'Definitions already up to date'}
-
-            return {'success': False, 'error': result.stderr or result.stdout}
-
-        except FileNotFoundError:
-            return {'success': False, 'error': 'freshclam not found. Is ClamAV installed?'}
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Update timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def scan_file(cls, file_path: str) -> Dict:
-        """Scan a single file for malware."""
-        if not os.path.exists(file_path):
-            return {'success': False, 'error': 'File not found'}
-
-        try:
-            result = subprocess.run(
-                ['clamscan', '--no-summary', file_path],
-                capture_output=True,
-                text=True,
-                timeout=60
-            )
-
-            infected = result.returncode == 1
-            scan_result = {
-                'success': True,
-                'file': file_path,
-                'infected': infected,
-                'output': result.stdout.strip(),
-                'scanned_at': datetime.now().isoformat()
-            }
-
-            if infected:
-                # Log and send notification
-                cls._log_alert('malware', f'Malware detected in {file_path}', {
-                    'file': file_path,
-                    'output': result.stdout.strip()
-                })
-                cls._send_security_notification(
-                    'malware_detected',
-                    f'Malware detected: {file_path}',
-                    severity='critical'
-                )
-
-            return scan_result
-
-        except FileNotFoundError:
-            return {'success': False, 'error': 'clamscan not found. Is ClamAV installed?'}
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Scan timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def scan_directory(cls, directory: str, recursive: bool = True) -> Dict:
-        """Start a directory scan (runs in background for large directories)."""
-        if not os.path.isdir(directory):
-            return {'success': False, 'error': 'Directory not found'}
-
-        if cls._scan_thread and cls._scan_thread.is_alive():
-            return {'success': False, 'error': 'A scan is already in progress'}
-
-        # Initialize scan status
-        cls._current_scan = {
-            'status': 'running',
-            'directory': directory,
-            'started_at': datetime.now().isoformat(),
-            'files_scanned': 0,
-            'infected_files': [],
-            'errors': []
-        }
-
-        # Start scan in background thread
-        cls._scan_thread = threading.Thread(
-            target=cls._run_directory_scan,
-            args=(directory, recursive),
-            daemon=True
-        )
-        cls._scan_thread.start()
-
-        return {
-            'success': True,
-            'message': f'Scan started for {directory}',
-            'scan_id': cls._current_scan['started_at']
-        }
-
-    @classmethod
-    def _run_directory_scan(cls, directory: str, recursive: bool) -> None:
-        """Execute directory scan (internal method)."""
-        config = cls.get_config()
-        exclude_paths = config.get('clamav', {}).get('exclude_paths', [])
-
-        try:
-            cmd = ['clamscan']
-            if recursive:
-                cmd.append('-r')
-            cmd.extend(['--infected', '--no-summary'])
-
-            # Add exclusions
-            for exclude in exclude_paths:
-                cmd.extend(['--exclude', exclude])
-
-            cmd.append(directory)
-
-            result = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                timeout=3600  # 1 hour timeout
-            )
-
-            # Parse output
-            infected_files = []
-            for line in result.stdout.strip().split('\n'):
-                if ': ' in line and 'FOUND' in line:
-                    file_path = line.split(':')[0]
-                    infected_files.append(file_path)
-
-            cls._current_scan['status'] = 'completed'
-            cls._current_scan['completed_at'] = datetime.now().isoformat()
-            cls._current_scan['infected_files'] = infected_files
-            cls._current_scan['output'] = result.stdout
-
-            # Log scan result
-            cls._log_scan(cls._current_scan)
-
-            # Send notification if malware found
-            if infected_files:
-                cls._send_security_notification(
-                    'malware_detected',
-                    f'Malware detected in {len(infected_files)} file(s) during scan of {directory}',
-                    severity='critical',
-                    details={'files': infected_files}
-                )
-
-        except subprocess.TimeoutExpired:
-            cls._current_scan['status'] = 'timeout'
-            cls._current_scan['error'] = 'Scan timed out after 1 hour'
-        except Exception as e:
-            cls._current_scan['status'] = 'error'
-            cls._current_scan['error'] = str(e)
-
-    @classmethod
-    def get_scan_status(cls) -> Dict:
-        """Get current scan status."""
-        if cls._current_scan is None:
-            return {'status': 'idle', 'message': 'No scan in progress'}
-        return cls._current_scan.copy()
-
-    @classmethod
-    def cancel_scan(cls) -> Dict:
-        """Cancel running scan."""
-        if cls._scan_thread and cls._scan_thread.is_alive():
-            # We can't easily kill the subprocess, but we can mark it
-            cls._current_scan['status'] = 'cancelled'
-            return {'success': True, 'message': 'Scan marked as cancelled'}
-        return {'success': False, 'error': 'No scan running'}
-
-    @classmethod
-    def quarantine_file(cls, file_path: str) -> Dict:
-        """Move infected file to quarantine."""
-        config = cls.get_config()
-        quarantine_path = config.get('clamav', {}).get('quarantine_path', paths.SERVERKIT_QUARANTINE_DIR)
-
-        if not os.path.exists(file_path):
-            return {'success': False, 'error': 'File not found'}
-
-        try:
-            # Create quarantine directory
-            os.makedirs(quarantine_path, exist_ok=True)
-
-            # Generate unique quarantine name
-            timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            original_name = os.path.basename(file_path)
-            quarantine_name = f"{timestamp}_{original_name}.quarantine"
-            quarantine_full_path = os.path.join(quarantine_path, quarantine_name)
-
-            # Move file
-            os.rename(file_path, quarantine_full_path)
-
-            # Log the quarantine action
-            cls._log_alert('quarantine', f'File quarantined: {file_path}', {
-                'original_path': file_path,
-                'quarantine_path': quarantine_full_path
-            })
-
-            return {
-                'success': True,
-                'message': 'File quarantined',
-                'original_path': file_path,
-                'quarantine_path': quarantine_full_path
-            }
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def get_quarantined_files(cls) -> Dict:
-        """List quarantined files."""
-        config = cls.get_config()
-        quarantine_path = config.get('clamav', {}).get('quarantine_path', paths.SERVERKIT_QUARANTINE_DIR)
-
-        if not os.path.exists(quarantine_path):
-            return {'success': True, 'files': []}
-
-        try:
-            files = []
-            for filename in os.listdir(quarantine_path):
-                full_path = os.path.join(quarantine_path, filename)
-                stat = os.stat(full_path)
-                files.append({
-                    'name': filename,
-                    'path': full_path,
-                    'size': stat.st_size,
-                    'quarantined_at': datetime.fromtimestamp(stat.st_mtime).isoformat()
-                })
-
-            return {'success': True, 'files': files}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def delete_quarantined_file(cls, filename: str) -> Dict:
-        """Permanently delete a quarantined file."""
-        config = cls.get_config()
-        quarantine_path = config.get('clamav', {}).get('quarantine_path', paths.SERVERKIT_QUARANTINE_DIR)
-        file_path = os.path.join(quarantine_path, filename)
-
-        if not os.path.exists(file_path):
-            return {'success': False, 'error': 'File not found'}
-
-        # Security check: ensure file is in quarantine directory
-        if not os.path.abspath(file_path).startswith(os.path.abspath(quarantine_path)):
-            return {'success': False, 'error': 'Invalid file path'}
-
-        try:
-            os.remove(file_path)
-            return {'success': True, 'message': 'File deleted'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
 
     # ==========================================
     # FILE INTEGRITY MONITORING
@@ -583,14 +243,42 @@ class SecurityService:
     # ==========================================
     # SUSPICIOUS ACTIVITY DETECTION
     # ==========================================
+    @staticmethod
+    def _auth_log_time(line: str, now: datetime) -> Optional[datetime]:
+        """When an auth log line was written, as naive local time, or None
+        when its stamp is neither of the two rsyslog writes by default.
+
+        The BSD stamp has no year, so it takes ``now``'s and steps back one
+        when that would put the line more than a day in the future, as a
+        December line read in January would be.
+        """
+        match = _RFC3339_STAMP_RE.match(line)
+        if match:
+            try:
+                stamp = datetime.fromisoformat(match.group(1))
+            except ValueError:
+                return None
+            return stamp.astimezone().replace(tzinfo=None)
+
+        match = _BSD_STAMP_RE.match(line)
+        if not match or match.group(1) not in _SYSLOG_MONTHS:
+            return None
+        month = _SYSLOG_MONTHS[match.group(1)]
+        day, hour, minute, second = (int(part) for part in match.groups()[1:])
+        try:
+            stamp = datetime(now.year, month, day, hour, minute, second)
+            if stamp > now + timedelta(days=1):
+                stamp = stamp.replace(year=now.year - 1)
+        except ValueError:  # Feb 29 outside a leap year, or a garbled stamp
+            return None
+        return stamp
+
     @classmethod
     def check_failed_logins(cls, since_hours: int = 24) -> Dict:
-        """Check for failed login attempts."""
+        """Count failed logins in the auth log over the last ``since_hours``."""
         try:
-            # Check auth.log or secure log
-            log_files = ['/var/log/auth.log', '/var/log/secure']
             log_file = None
-            for lf in log_files:
+            for lf in cls.AUTH_LOGS:
                 if os.path.exists(lf):
                     log_file = lf
                     break
@@ -598,13 +286,19 @@ class SecurityService:
             if not log_file:
                 return {'success': False, 'error': 'Auth log not found'}
 
-            cutoff_time = datetime.now() - timedelta(hours=since_hours)
+            now = datetime.now()
+            cutoff_time = now - timedelta(hours=since_hours)
             failed_attempts = []
 
             with open(log_file, 'r') as f:
                 for line in f:
                     if 'Failed password' in line or 'authentication failure' in line.lower():
-                        # Parse the log line to extract IP and user
+                        # A line whose stamp cannot be read is kept rather
+                        # than dropped: it may be recent, and leaving it out
+                        # would hide failures instead of counting them.
+                        written = cls._auth_log_time(line, now)
+                        if written is not None and written < cutoff_time:
+                            continue
                         failed_attempts.append(line.strip())
 
             config = cls.get_config()
@@ -745,8 +439,13 @@ class SecurityService:
 
     @classmethod
     def get_security_summary(cls) -> Dict:
-        """Get overall security status summary."""
-        clamav_status = cls.get_clamav_status()
+        """Get overall security status summary.
+
+        Core-only view: malware scanning lives in the serverkit-clamav
+        extension now, so the summary no longer carries `clamav`/`scan_status`
+        fields — the extension's own tabs report scanner state. Events,
+        integrity and notification toggles are core-owned and stay.
+        """
         config = cls.get_config()
 
         # Get recent events count
@@ -773,12 +472,7 @@ class SecurityService:
             except Exception:
                 continue
 
-        # Check scan status
-        scan_status = cls.get_scan_status()
-
         return {
-            'clamav': clamav_status,
-            'scan_status': scan_status.get('status', 'idle'),
             'file_integrity': {
                 'enabled': config.get('file_integrity', {}).get('enabled', False),
                 'database_exists': os.path.exists(cls.INTEGRITY_DB)
@@ -797,187 +491,41 @@ class SecurityService:
         }
 
     # ==========================================
-    # FAIL2BAN INTEGRATION
-    # ==========================================
-    @classmethod
-    def get_fail2ban_status(cls) -> Dict:
-        """Get Fail2ban installation and service status."""
-        result = {
-            'installed': False,
-            'service_running': False,
-            'version': None,
-            'jails': []
-        }
-
-        try:
-            version_output = subprocess.run(
-                ['fail2ban-client', '--version'],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            if version_output.returncode == 0:
-                result['installed'] = True
-                result['version'] = version_output.stdout.strip().split('\n')[0]
-        except (FileNotFoundError, subprocess.TimeoutExpired):
-            pass
-
-        if result['installed']:
-            try:
-                result['service_running'] = ServiceControl.is_active('fail2ban')
-            except Exception:
-                pass
-
-            if result['service_running']:
-                try:
-                    jails_output = subprocess.run(
-                        ['fail2ban-client', 'status'],
-                        capture_output=True,
-                        text=True,
-                        timeout=10
-                    )
-                    if jails_output.returncode == 0:
-                        for line in jails_output.stdout.split('\n'):
-                            if 'Jail list:' in line:
-                                jails_str = line.split(':')[1].strip()
-                                if jails_str:
-                                    result['jails'] = [j.strip() for j in jails_str.split(',')]
-                except Exception:
-                    pass
-
-        return result
-
-    @classmethod
-    def install_fail2ban(cls) -> Dict:
-        """Install Fail2ban."""
-        try:
-            manager = PackageManager.detect()
-            if manager is None:
-                return {'success': False, 'error': 'Unsupported package manager'}
-
-            result = PackageManager.install('fail2ban', timeout=300)
-
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr}
-
-            ServiceControl.enable('fail2ban', timeout=10)
-            ServiceControl.start('fail2ban', timeout=10)
-
-            return {'success': True, 'message': 'Fail2ban installed successfully'}
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Installation timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def get_fail2ban_jail_status(cls, jail: str) -> Dict:
-        """Get status of a specific Fail2ban jail."""
-        try:
-            result = subprocess.run(
-                ['fail2ban-client', 'status', jail],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if result.returncode != 0:
-                return {'success': False, 'error': f'Jail {jail} not found'}
-
-            status = {
-                'jail': jail,
-                'currently_banned': 0,
-                'total_banned': 0,
-                'banned_ips': [],
-                'currently_failed': 0,
-                'total_failed': 0
-            }
-
-            for line in result.stdout.split('\n'):
-                line = line.strip()
-                if 'Currently banned:' in line:
-                    status['currently_banned'] = int(line.split(':')[1].strip())
-                elif 'Total banned:' in line:
-                    status['total_banned'] = int(line.split(':')[1].strip())
-                elif 'Banned IP list:' in line:
-                    ips_str = line.split(':')[1].strip()
-                    if ips_str:
-                        status['banned_ips'] = ips_str.split()
-                elif 'Currently failed:' in line:
-                    status['currently_failed'] = int(line.split(':')[1].strip())
-                elif 'Total failed:' in line:
-                    status['total_failed'] = int(line.split(':')[1].strip())
-
-            return {'success': True, **status}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def get_all_fail2ban_bans(cls) -> Dict:
-        """Get all banned IPs across all jails."""
-        status = cls.get_fail2ban_status()
-        if not status['service_running']:
-            return {'success': False, 'error': 'Fail2ban is not running'}
-
-        all_bans = []
-        for jail in status['jails']:
-            jail_status = cls.get_fail2ban_jail_status(jail)
-            if jail_status.get('success'):
-                for ip in jail_status.get('banned_ips', []):
-                    all_bans.append({'ip': ip, 'jail': jail})
-
-        return {'success': True, 'banned_ips': all_bans, 'total': len(all_bans)}
-
-    @classmethod
-    def unban_ip(cls, ip: str, jail: str = None) -> Dict:
-        """Unban an IP from Fail2ban."""
-        try:
-            if jail:
-                result = subprocess.run(
-                    ['fail2ban-client', 'set', jail, 'unbanip', ip],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-            else:
-                result = subprocess.run(
-                    ['fail2ban-client', 'unban', ip],
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-
-            if result.returncode == 0:
-                return {'success': True, 'message': f'IP {ip} unbanned'}
-            return {'success': False, 'error': result.stderr or 'Failed to unban IP'}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def ban_ip(cls, ip: str, jail: str = 'sshd') -> Dict:
-        """Manually ban an IP in Fail2ban."""
-        try:
-            result = subprocess.run(
-                ['fail2ban-client', 'set', jail, 'banip', ip],
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-
-            if result.returncode == 0:
-                return {'success': True, 'message': f'IP {ip} banned in {jail}'}
-            return {'success': False, 'error': result.stderr or 'Failed to ban IP'}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    # ==========================================
     # SSH KEY MANAGEMENT
     # ==========================================
     SSH_DIR = '/root/.ssh'
     AUTHORIZED_KEYS = '/root/.ssh/authorized_keys'
+    SSH_KEY_TYPES = frozenset({
+        'ssh-rsa',
+        'ssh-ed25519',
+        'ecdsa-sha2-nistp256',
+        'ecdsa-sha2-nistp384',
+        'ecdsa-sha2-nistp521',
+    })
+
+    @classmethod
+    def _parse_ssh_public_key(cls, key_line: str) -> Optional[Dict[str, str]]:
+        """Return key fields from an authorized_keys line.
+
+        Existing entries may begin with restrictions such as ``from=`` or
+        ``command=``.  Splitting those lines at fixed indexes mistakes an
+        option for the key type and can miss duplicate key data, especially
+        when a quoted option contains spaces.
+        """
+        try:
+            parts = shlex.split(key_line, comments=False, posix=True)
+        except ValueError:
+            return None
+
+        for index, part in enumerate(parts[:-1]):
+            if part not in cls.SSH_KEY_TYPES:
+                continue
+            return {
+                'type': part,
+                'data': parts[index + 1],
+                'comment': ' '.join(parts[index + 2:]),
+            }
+        return None
 
     @classmethod
     def get_ssh_keys(cls, user: str = 'root') -> Dict:
@@ -993,21 +541,27 @@ class SecurityService:
         try:
             keys = []
             with open(auth_keys_path, 'r') as f:
-                for idx, line in enumerate(f):
+                # The id must index the same sequence remove_ssh_key pops
+                # from: non-blank, non-comment lines in file order. Numbering
+                # over raw file lines shifts every id past a comment banner,
+                # so delete-by-id would remove the wrong key.
+                key_idx = -1
+                for line in f:
                     line = line.strip()
                     if not line or line.startswith('#'):
                         continue
+                    key_idx += 1
 
-                    parts = line.split()
-                    if len(parts) >= 2:
-                        key_type = parts[0]
-                        key_data = parts[1]
-                        comment = ' '.join(parts[2:]) if len(parts) > 2 else ''
+                    parsed = cls._parse_ssh_public_key(line)
+                    if parsed:
+                        key_type = parsed['type']
+                        key_data = parsed['data']
+                        comment = parsed['comment']
 
                         fingerprint = cls._get_key_fingerprint(line)
 
                         keys.append({
-                            'id': idx,
+                            'id': key_idx,
                             'type': key_type,
                             'fingerprint': fingerprint,
                             'comment': comment,
@@ -1023,15 +577,9 @@ class SecurityService:
     def _get_key_fingerprint(cls, key_line: str) -> str:
         """Get SSH key fingerprint."""
         try:
-            result = subprocess.run(
-                ['ssh-keygen', '-lf', '-'],
-                input=key_line,
-                capture_output=True,
-                text=True,
-                timeout=5
-            )
-            if result.returncode == 0:
-                parts = result.stdout.strip().split()
+            result = run_checked(['ssh-keygen', '-lf', '-'], input=key_line, timeout=5)
+            if result['success']:
+                parts = result['output'].strip().split()
                 if len(parts) >= 2:
                     return parts[1]
         except Exception:
@@ -1046,7 +594,7 @@ class SecurityService:
             return {'success': False, 'error': 'Key cannot be empty'}
 
         parts = key.split()
-        if len(parts) < 2 or parts[0] not in ['ssh-rsa', 'ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521']:
+        if len(parts) < 2 or parts[0] not in cls.SSH_KEY_TYPES:
             return {'success': False, 'error': 'Invalid SSH key format'}
 
         if user == 'root':
@@ -1059,12 +607,21 @@ class SecurityService:
         try:
             os.makedirs(ssh_dir, mode=0o700, exist_ok=True)
 
+            existing = ''
             if os.path.exists(auth_keys_path):
                 with open(auth_keys_path, 'r') as f:
-                    if key in f.read():
+                    existing = f.read()
+                # Compare the key-data token, not a raw substring: a key whose
+                # text happens to be contained in a longer line is not the
+                # same key.
+                for existing_line in existing.splitlines():
+                    parsed = cls._parse_ssh_public_key(existing_line)
+                    if parsed and parsed['data'] == parts[1]:
                         return {'success': False, 'error': 'Key already exists'}
 
             with open(auth_keys_path, 'a') as f:
+                if existing and not existing.endswith('\n'):
+                    f.write('\n')
                 f.write(key + '\n')
 
             os.chmod(auth_keys_path, 0o600)
@@ -1089,22 +646,19 @@ class SecurityService:
             with open(auth_keys_path, 'r') as f:
                 lines = f.readlines()
 
-            key_lines = []
-            other_lines = []
-            for line in lines:
-                stripped = line.strip()
-                if stripped and not stripped.startswith('#'):
-                    key_lines.append(line)
-                else:
-                    other_lines.append(line)
+            # Same id space as get_ssh_keys: the nth non-blank, non-comment
+            # line. Delete it in place so comments/blank lines keep their
+            # position and the remaining ids stay stable.
+            key_indices = [i for i, line in enumerate(lines)
+                           if line.strip() and not line.strip().startswith('#')]
 
-            if key_id < 0 or key_id >= len(key_lines):
+            if key_id < 0 or key_id >= len(key_indices):
                 return {'success': False, 'error': 'Invalid key ID'}
 
-            key_lines.pop(key_id)
+            del lines[key_indices[key_id]]
 
             with open(auth_keys_path, 'w') as f:
-                f.writelines(other_lines + key_lines)
+                f.writelines(lines)
 
             return {'success': True, 'message': 'SSH key removed'}
 
@@ -1226,8 +780,8 @@ class SecurityService:
         passed_checks = 0
 
         try:
-            uname = subprocess.run(['uname', '-a'], capture_output=True, text=True, timeout=5)
-            audit['system']['kernel'] = uname.stdout.strip() if uname.returncode == 0 else 'Unknown'
+            uname = run_checked(['uname', '-a'], timeout=5)
+            audit['system']['kernel'] = uname['output'].strip() if uname['success'] else 'Unknown'
         except Exception:
             audit['system']['kernel'] = 'Unknown'
 
@@ -1339,7 +893,8 @@ class SecurityService:
         }
 
         checks['total_checks'] += 1
-        status = cls.get_fail2ban_status()
+        from app.services.fail2ban_jail_service import Fail2banJailService
+        status = Fail2banJailService.get_fail2ban_status()
         if status['service_running']:
             checks['passed_checks'] += 1
             checks['findings'].append({'severity': 'pass', 'message': f'Fail2ban is running with {len(status["jails"])} jails'})
@@ -1362,9 +917,9 @@ class SecurityService:
         checks['total_checks'] += 1
         try:
             if PackageManager.detect() == 'apt':
-                result = subprocess.run(['apt', 'list', '--upgradable'], capture_output=True, text=True, timeout=60)
-                if result.returncode == 0:
-                    lines = [l for l in result.stdout.split('\n') if '/' in l]
+                result = run_checked(['apt', 'list', '--upgradable'], timeout=60)
+                if result['success']:
+                    lines = [l for l in result['output'].split('\n') if '/' in l]
                     if len(lines) == 0:
                         checks['passed_checks'] += 1
                         checks['findings'].append({'severity': 'pass', 'message': 'System is up to date'})
@@ -1408,227 +963,3 @@ class SecurityService:
 
         return recommendations
 
-    # ==========================================
-    # VULNERABILITY SCANNING (Lynis)
-    # ==========================================
-    @classmethod
-    def get_lynis_status(cls) -> Dict:
-        """Check if Lynis is installed."""
-        try:
-            result = subprocess.run(['lynis', '--version'], capture_output=True, text=True, timeout=10)
-            if result.returncode == 0:
-                return {'installed': True, 'version': result.stdout.strip()}
-        except FileNotFoundError:
-            pass
-        except Exception:
-            pass
-        return {'installed': False, 'version': None}
-
-    @classmethod
-    def install_lynis(cls) -> Dict:
-        """Install Lynis security auditing tool."""
-        try:
-            manager = PackageManager.detect()
-            if manager is None:
-                return {'success': False, 'error': 'Unsupported package manager'}
-
-            result = PackageManager.install('lynis', timeout=300)
-
-            if result.returncode != 0:
-                return {'success': False, 'error': result.stderr}
-
-            return {'success': True, 'message': 'Lynis installed successfully'}
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Installation timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    _lynis_scan = None
-    _lynis_thread = None
-
-    @classmethod
-    def run_lynis_scan(cls) -> Dict:
-        """Run a Lynis security audit scan."""
-        if cls._lynis_thread and cls._lynis_thread.is_alive():
-            return {'success': False, 'error': 'A scan is already in progress'}
-
-        status = cls.get_lynis_status()
-        if not status['installed']:
-            return {'success': False, 'error': 'Lynis is not installed'}
-
-        cls._lynis_scan = {
-            'status': 'running',
-            'started_at': datetime.now().isoformat(),
-            'output': '',
-            'warnings': [],
-            'suggestions': [],
-            'hardening_index': None
-        }
-
-        cls._lynis_thread = threading.Thread(target=cls._run_lynis_scan_thread, daemon=True)
-        cls._lynis_thread.start()
-
-        return {'success': True, 'message': 'Lynis scan started'}
-
-    @classmethod
-    def _run_lynis_scan_thread(cls) -> None:
-        """Execute Lynis scan in background thread."""
-        try:
-            result = subprocess.run(
-                ['lynis', 'audit', 'system', '--quick', '--no-colors'],
-                capture_output=True,
-                text=True,
-                timeout=1800
-            )
-
-            cls._lynis_scan['output'] = result.stdout
-            cls._lynis_scan['status'] = 'completed'
-            cls._lynis_scan['completed_at'] = datetime.now().isoformat()
-
-            for line in result.stdout.split('\n'):
-                if 'Warning:' in line:
-                    cls._lynis_scan['warnings'].append(line.strip())
-                elif 'Suggestion:' in line:
-                    cls._lynis_scan['suggestions'].append(line.strip())
-                elif 'Hardening index' in line:
-                    try:
-                        idx = line.split(':')[1].strip().split()[0]
-                        cls._lynis_scan['hardening_index'] = int(idx)
-                    except Exception:
-                        pass
-
-        except subprocess.TimeoutExpired:
-            cls._lynis_scan['status'] = 'timeout'
-            cls._lynis_scan['error'] = 'Scan timed out'
-        except Exception as e:
-            cls._lynis_scan['status'] = 'error'
-            cls._lynis_scan['error'] = str(e)
-
-    @classmethod
-    def get_lynis_scan_status(cls) -> Dict:
-        """Get current Lynis scan status."""
-        if cls._lynis_scan is None:
-            return {'status': 'idle', 'message': 'No scan in progress'}
-        return cls._lynis_scan.copy()
-
-    # ==========================================
-    # AUTOMATIC SECURITY UPDATES
-    # ==========================================
-    @classmethod
-    def get_auto_updates_status(cls) -> Dict:
-        """Get automatic security updates status."""
-        result = {
-            'supported': False,
-            'enabled': False,
-            'package': None,
-            'settings': {}
-        }
-
-        manager = PackageManager.detect()
-
-        if manager == 'apt':
-            result['supported'] = True
-            result['package'] = 'unattended-upgrades'
-
-            try:
-                result['installed'] = PackageManager.is_installed('unattended-upgrades')
-            except Exception:
-                result['installed'] = False
-
-            config_path = '/etc/apt/apt.conf.d/20auto-upgrades'
-            if os.path.exists(config_path):
-                try:
-                    with open(config_path, 'r') as f:
-                        content = f.read()
-                        result['enabled'] = 'APT::Periodic::Unattended-Upgrade "1"' in content
-                        result['settings']['auto_update'] = 'APT::Periodic::Update-Package-Lists "1"' in content
-                except Exception:
-                    pass
-
-        elif manager == 'dnf':
-            result['supported'] = True
-            result['package'] = 'dnf-automatic'
-
-            try:
-                result['enabled'] = ServiceControl.is_enabled('dnf-automatic.timer')
-            except Exception:
-                pass
-
-        return result
-
-    @classmethod
-    def install_auto_updates(cls) -> Dict:
-        """Install automatic security updates package."""
-        try:
-            manager = PackageManager.detect()
-
-            if manager == 'apt':
-                result = PackageManager.install(['unattended-upgrades', 'apt-listchanges'], timeout=300)
-                if result.returncode != 0:
-                    return {'success': False, 'error': result.stderr}
-                return {'success': True, 'message': 'unattended-upgrades installed'}
-
-            elif manager == 'dnf':
-                result = PackageManager.install('dnf-automatic', timeout=300)
-                if result.returncode != 0:
-                    return {'success': False, 'error': result.stderr}
-                return {'success': True, 'message': 'dnf-automatic installed'}
-
-            return {'success': False, 'error': 'Unsupported package manager'}
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Installation timed out'}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def enable_auto_updates(cls) -> Dict:
-        """Enable automatic security updates."""
-        try:
-            manager = PackageManager.detect()
-
-            if manager == 'apt':
-                config_content = '''APT::Periodic::Update-Package-Lists "1";
-APT::Periodic::Unattended-Upgrade "1";
-APT::Periodic::AutocleanInterval "7";
-'''
-                config_path = '/etc/apt/apt.conf.d/20auto-upgrades'
-                with open(config_path, 'w') as f:
-                    f.write(config_content)
-                return {'success': True, 'message': 'Automatic updates enabled'}
-
-            elif manager == 'dnf':
-                ServiceControl.enable('dnf-automatic.timer', timeout=10)
-                ServiceControl.start('dnf-automatic.timer', timeout=10)
-                return {'success': True, 'message': 'Automatic updates enabled'}
-
-            return {'success': False, 'error': 'Unsupported package manager'}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def disable_auto_updates(cls) -> Dict:
-        """Disable automatic security updates."""
-        try:
-            manager = PackageManager.detect()
-
-            if manager == 'apt':
-                config_content = '''APT::Periodic::Update-Package-Lists "0";
-APT::Periodic::Unattended-Upgrade "0";
-'''
-                config_path = '/etc/apt/apt.conf.d/20auto-upgrades'
-                with open(config_path, 'w') as f:
-                    f.write(config_content)
-                return {'success': True, 'message': 'Automatic updates disabled'}
-
-            elif manager == 'dnf':
-                ServiceControl.disable('dnf-automatic.timer', timeout=10)
-                ServiceControl.stop('dnf-automatic.timer', timeout=10)
-                return {'success': True, 'message': 'Automatic updates disabled'}
-
-            return {'success': False, 'error': 'Unsupported package manager'}
-
-        except Exception as e:
-            return {'success': False, 'error': str(e)}

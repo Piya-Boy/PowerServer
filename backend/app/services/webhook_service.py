@@ -42,8 +42,7 @@ class WebhookService:
                        source_branch: str = 'main', local_repo_name: str = None,
                        sync_direction: str = 'pull', auto_sync: bool = True,
                        app_id: int = None, deploy_on_push: bool = False,
-                       pre_deploy_script: str = None, post_deploy_script: str = None,
-                       zero_downtime: bool = False) -> Dict:
+                       pre_deploy_script: str = None, post_deploy_script: str = None) -> Dict:
         """Create a new webhook configuration."""
         from app import db
         from app.models import GitWebhook, Application
@@ -60,9 +59,11 @@ class WebhookService:
 
         # Validate app_id if provided
         if app_id:
-            app = Application.query.get(app_id)
+            # query_active(): binding a webhook to a tombstoned app would let a
+            # push fire deploys and outbound callbacks for a deleted app.
+            app = Application.query_active().filter_by(id=app_id).first()
             if not app:
-                return {'success': False, 'error': 'Application not found'}
+                return {'success': False, 'error': 'Service not found'}
 
         # Generate secure tokens
         secret = secrets.token_hex(32)
@@ -83,7 +84,6 @@ class WebhookService:
                 deploy_on_push=deploy_on_push,
                 pre_deploy_script=pre_deploy_script,
                 post_deploy_script=post_deploy_script,
-                zero_downtime=zero_downtime
             )
 
             db.session.add(webhook)
@@ -134,8 +134,6 @@ class WebhookService:
                 webhook.pre_deploy_script = data['preDeployScript'] if data['preDeployScript'] else None
             if 'postDeployScript' in data:
                 webhook.post_deploy_script = data['postDeployScript'] if data['postDeployScript'] else None
-            if 'zeroDowntime' in data:
-                webhook.zero_downtime = data['zeroDowntime']
 
             db.session.commit()
 
@@ -316,6 +314,35 @@ class WebhookService:
         return {'success': True, 'message': f'Event {event_type} ignored', 'action': 'ignored'}
 
     @classmethod
+    def _normalize_repo_url(cls, url: str) -> str:
+        """Normalize a git repo URL for matching (scheme/.git/case/creds agnostic).
+
+        Maps both 'git@github.com:owner/repo.git' and
+        'https://github.com/owner/repo' to 'github.com/owner/repo'.
+        """
+        if not url:
+            return ''
+        u = url.strip()
+        # Strip scheme: https://, http://, ssh://, git://
+        for scheme in ('https://', 'http://', 'ssh://', 'git://'):
+            if u.lower().startswith(scheme):
+                u = u[len(scheme):]
+                break
+        else:
+            # SCP-like syntax: git@host:owner/repo(.git) -> host/owner/repo
+            if u.startswith('git@') or ('@' in u.split('/')[0] and ':' in u.split('/')[0]):
+                u = u.split('@', 1)[1] if '@' in u else u
+                u = u.replace(':', '/', 1)
+        # Strip embedded credentials user:pass@host
+        if '@' in u.split('/')[0]:
+            u = u.split('@', 1)[1]
+        # Drop trailing slash and .git suffix
+        u = u.rstrip('/')
+        if u.lower().endswith('.git'):
+            u = u[:-4]
+        return u.lower()
+
+    @classmethod
     def _verify_signature(cls, webhook, source: str, signature: str, payload: bytes) -> bool:
         """Verify the webhook signature based on source."""
         if not signature:
@@ -386,6 +413,39 @@ class WebhookService:
         # Extract branch name from ref (refs/heads/main -> main)
         pushed_branch = ref.replace('refs/heads/', '') if ref.startswith('refs/heads/') else ref
 
+        # --- WordPress site auto-deploy fan-out (Roadmap #13) ---
+        # Independent of this webhook's own app/branch config: deploy any
+        # WordPressSite whose connected repo+branch matches the push.
+        try:
+            from app.models.wordpress_site import WordPressSite
+            from app.services.wordpress_bridge import git_wordpress_service
+            GitWordPressService = git_wordpress_service()
+
+            pushed_norm = cls._normalize_repo_url(webhook.source_repo_url)
+            wp_deployed = 0
+            wp_sites = WordPressSite.query.filter_by(auto_deploy=True).all()
+            for wp_site in wp_sites:
+                if not wp_site.git_repo_url:
+                    continue
+                if cls._normalize_repo_url(wp_site.git_repo_url) != pushed_norm:
+                    continue
+                if (wp_site.git_branch or 'main') != pushed_branch:
+                    continue
+                wp_result = GitWordPressService.deploy_from_commit(
+                    site_id=wp_site.id,
+                    commit_sha=log.commit_sha,
+                    branch=pushed_branch,
+                    create_snapshot=True,
+                )
+                if wp_result.get('success'):
+                    wp_deployed += 1
+            if wp_deployed:
+                suffix = f' | WordPress sites deployed: {wp_deployed}'
+                log.status_message = (log.status_message or '') + suffix
+        except Exception:
+            pass  # WordPress fan-out is best-effort; never break the webhook
+        # --- end WordPress fan-out ---
+
         if pushed_branch != configured_branch:
             log.status = 'ignored'
             log.status_message = f'Push to {pushed_branch}, configured for {configured_branch}'
@@ -412,8 +472,14 @@ class WebhookService:
             actions = ['synced']
             deployment_result = None
 
-            # Trigger deployment if configured
-            if webhook.deploy_on_push and webhook.app_id:
+            # Trigger deployment if configured. The liveness check is here and
+            # not only at bind time: a push must not rebuild and restart the
+            # containers of an app that was deleted after the webhook was saved.
+            from app.models import Application
+            deploy_app = (Application.query_active()
+                          .filter_by(id=webhook.app_id).first()
+                          if webhook.app_id else None)
+            if webhook.deploy_on_push and deploy_app:
                 deployment_result = GitDeployService.deploy(
                     app_id=webhook.app_id,
                     webhook_id=webhook.id,
@@ -427,6 +493,13 @@ class WebhookService:
                     actions.append('deployed')
                     log.status = 'processed'
                     log.status_message = f'Deployed v{deployment_result.get("version")} ({log.commit_sha[:7] if log.commit_sha else "unknown"})'
+                    # Push-to-reconfigure: re-read serverkit.yaml.
+                    try:
+                        from app.services.manifest_sync_service import ManifestSyncService
+                        ManifestSyncService.resync_for_app(
+                            webhook.app_id, commit=log.commit_sha, trigger='webhook')
+                    except Exception:
+                        pass
                 else:
                     log.status = 'failed'
                     log.status_message = f'Deployment failed: {deployment_result.get("error")}'
@@ -511,56 +584,3 @@ class WebhookService:
         except Exception as e:
             db.session.rollback()
             return {'success': False, 'error': str(e)}
-
-    @classmethod
-    def get_webhook_setup_instructions(cls, webhook_id: int) -> Dict:
-        """Get setup instructions for a webhook."""
-        from app.models import GitWebhook
-
-        webhook = GitWebhook.query.get(webhook_id)
-        if not webhook:
-            return {'success': False, 'error': 'Webhook not found'}
-
-        webhook_url = webhook.to_dict()['webhook_url']
-
-        instructions = {
-            'github': {
-                'title': 'GitHub Webhook Setup',
-                'steps': [
-                    'Go to your GitHub repository Settings > Webhooks',
-                    'Click "Add webhook"',
-                    f'Payload URL: YOUR_SERVER_URL{webhook_url}',
-                    'Content type: application/json',
-                    f'Secret: (the secret provided when creating this webhook)',
-                    'Select "Just the push event" or customize events',
-                    'Click "Add webhook"'
-                ]
-            },
-            'gitlab': {
-                'title': 'GitLab Webhook Setup',
-                'steps': [
-                    'Go to your GitLab project Settings > Webhooks',
-                    f'URL: YOUR_SERVER_URL{webhook_url}',
-                    f'Secret token: (the secret provided when creating this webhook)',
-                    'Select "Push events" trigger',
-                    'Click "Add webhook"'
-                ]
-            },
-            'bitbucket': {
-                'title': 'Bitbucket Webhook Setup',
-                'steps': [
-                    'Go to your Bitbucket repository Settings > Webhooks',
-                    'Click "Add webhook"',
-                    f'URL: YOUR_SERVER_URL{webhook_url}',
-                    'Select "Repository push" trigger',
-                    'Click "Save"'
-                ]
-            }
-        }
-
-        return {
-            'success': True,
-            'source': webhook.source,
-            'webhook_url': webhook_url,
-            'instructions': instructions.get(webhook.source, {})
-        }

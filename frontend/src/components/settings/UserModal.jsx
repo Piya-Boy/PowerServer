@@ -1,226 +1,211 @@
-import React, { useState, useEffect } from 'react';
-import { useAuth } from '../../contexts/AuthContext';
+import { useState, useEffect } from 'react';
+import { useAuth } from '../../contexts/useAuth.js';
+import api from '../../services/api';
+import PermissionEditor from './PermissionEditor';
+import Modal from '../Modal';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Select, SelectTrigger, SelectContent, SelectItem, SelectValue } from '@/components/ui/select';
+import FormField, { FormRow } from '../FormField';
+import useForm from '../../hooks/useForm';
+import { userPayload, validateUser, valuesForUser } from './userForm';
+import { useTranslation } from 'react-i18next';
 
 const UserModal = ({ user, onSave, onClose }) => {
-    const [formData, setFormData] = useState({
-        email: '',
-        username: '',
-        password: '',
-        confirmPassword: '',
-        role: 'developer',
-        is_active: true
-    });
-    const [error, setError] = useState('');
-    const [loading, setLoading] = useState(false);
+    const { t } = useTranslation();
+    const [permissions, setPermissions] = useState({});
+    const [showPermissions, setShowPermissions] = useState(false);
+    const [templates, setTemplates] = useState({});
     const { user: currentUser } = useAuth();
 
     const isEditing = !!user;
     const isSelf = user?.id === currentUser?.id;
+    const form = useForm({
+        initialValues: valuesForUser(user),
+        validate: (values) => validateUser(values, { isEditing }),
+        onSubmit: async (values) => {
+            await onSave(userPayload(values, {
+                permissions,
+                includePermissions: showPermissions,
+            }));
+        },
+    });
+    const resetForm = form.reset;
 
     useEffect(() => {
-        if (user) {
-            setFormData({
-                email: user.email || '',
-                username: user.username || '',
-                password: '',
-                confirmPassword: '',
-                role: user.role || 'developer',
-                is_active: user.is_active !== false
-            });
-        }
-    }, [user]);
+        resetForm(valuesForUser(user));
+        const nextPermissions = user?.permissions || {};
+        setPermissions(nextPermissions);
+        // Show permissions section if user has custom permissions set
+        setShowPermissions(Object.keys(nextPermissions).length > 0);
+    }, [user, resetForm]);
 
-    function handleChange(e) {
-        const { name, value, type, checked } = e.target;
-        setFormData(prev => ({
-            ...prev,
-            [name]: type === 'checkbox' ? checked : value
-        }));
-    }
+    useEffect(() => {
+        api.getPermissionTemplates().then(data => {
+            setTemplates(data.templates || {});
+        }).catch(() => {});
+    }, []);
 
-    async function handleSubmit(e) {
-        e.preventDefault();
-        setError('');
-
-        // Validation
-        if (!formData.email || !formData.username) {
-            setError('Email and username are required');
-            return;
-        }
-
-        if (!isEditing && !formData.password) {
-            setError('Password is required for new users');
-            return;
-        }
-
-        if (formData.password && formData.password.length < 8) {
-            setError('Password must be at least 8 characters');
-            return;
-        }
-
-        if (formData.password && formData.password !== formData.confirmPassword) {
-            setError('Passwords do not match');
-            return;
-        }
-
-        setLoading(true);
-
-        try {
-            const userData = {
-                email: formData.email,
-                username: formData.username,
-                role: formData.role,
-                is_active: formData.is_active
-            };
-
-            // Only include password if it's been set
-            if (formData.password) {
-                userData.password = formData.password;
-            }
-
-            await onSave(userData);
-        } catch (err) {
-            setError(err.message || 'Failed to save user');
-        } finally {
-            setLoading(false);
+    function handleRoleChange(newRole) {
+        form.setValue('role', newRole);
+        if (templates[newRole]) {
+            setPermissions(templates[newRole]);
         }
     }
 
     return (
-        <div className="modal-overlay">
-            <div className="modal modal-md">
-                <div className="modal-header">
-                    <h3>{isEditing ? 'Edit User' : 'Add New User'}</h3>
-                    <button className="modal-close" onClick={onClose}>
-                        <svg viewBox="0 0 24 24" width="20" height="20" stroke="currentColor" fill="none" strokeWidth="2">
-                            <line x1="18" y1="6" x2="6" y2="18"/>
-                            <line x1="6" y1="6" x2="18" y2="18"/>
-                        </svg>
-                    </button>
-                </div>
-
-                <form onSubmit={handleSubmit}>
+        <Modal open={true} onClose={onClose} title={isEditing ? t('app.userModal.editUser', 'Edit user') : t('app.userModal.addNewUser', 'New user')} size="md">
+                <form onSubmit={form.handleSubmit}>
                     <div className="modal-body">
-                        {error && <div className="error-message">{error}</div>}
+                        {form.submitError && <div className="error-message" role="alert">{form.submitError}</div>}
 
-                        <div className="form-group">
-                            <label htmlFor="email">Email</label>
-                            <input
+                        <FormField label={t('app.userModal.email', 'Email')} htmlFor="email" required error={form.getFieldError('email')}>
+                            <Input
+                                {...form.getFieldProps('email')}
                                 type="email"
                                 id="email"
-                                name="email"
-                                value={formData.email}
-                                onChange={handleChange}
                                 placeholder="user@example.com"
                                 required
                             />
-                        </div>
+                        </FormField>
 
-                        <div className="form-group">
-                            <label htmlFor="username">Username</label>
-                            <input
+                        <FormField label={t('common.labels.username', 'Username')} htmlFor="username" required error={form.getFieldError('username')}>
+                            <Input
+                                {...form.getFieldProps('username')}
                                 type="text"
                                 id="username"
-                                name="username"
-                                value={formData.username}
-                                onChange={handleChange}
-                                placeholder="Enter username"
+                                placeholder={t('app.userModal.enterUsername', 'Enter username')}
                                 required
                             />
-                        </div>
+                        </FormField>
 
-                        <div className="form-row">
-                            <div className="form-group">
-                                <label htmlFor="password">
-                                    {isEditing ? 'New Password (leave blank to keep current)' : 'Password'}
-                                </label>
-                                <input
+                        <FormRow>
+                            <FormField
+                                label={isEditing ? t('app.userModal.newPasswordLeaveBlankToKeep', 'New password (leave blank to keep current)') : t('common.labels.password', 'Password')}
+                                htmlFor="password"
+                                required={!isEditing}
+                                error={form.getFieldError('password')}
+                            >
+                                <Input
+                                    {...form.getFieldProps('password')}
                                     type="password"
                                     id="password"
-                                    name="password"
-                                    value={formData.password}
-                                    onChange={handleChange}
-                                    placeholder={isEditing ? 'Leave blank to keep current' : 'At least 8 characters'}
+                                    placeholder={isEditing ? t('app.userModal.leaveBlankToKeepCurrent', 'Leave blank to keep current') : t('app.userModal.atLeast8Characters', 'At least 8 characters')}
                                     required={!isEditing}
                                 />
-                            </div>
+                            </FormField>
 
-                            <div className="form-group">
-                                <label htmlFor="confirmPassword">Confirm Password</label>
-                                <input
+                            <FormField
+                                label={t('app.userModal.confirmPassword', 'Confirm password')}
+                                htmlFor="confirmPassword"
+                                required={Boolean(form.values.password)}
+                                error={form.getFieldError('confirmPassword')}
+                            >
+                                <Input
+                                    {...form.getFieldProps('confirmPassword')}
                                     type="password"
                                     id="confirmPassword"
-                                    name="confirmPassword"
-                                    value={formData.confirmPassword}
-                                    onChange={handleChange}
-                                    placeholder="Confirm password"
-                                    required={!!formData.password}
+                                    placeholder={t('app.userModal.confirmPassword2', 'Confirm password')}
+                                    required={Boolean(form.values.password)}
                                 />
-                            </div>
-                        </div>
+                            </FormField>
+                        </FormRow>
 
                         <div className="form-group">
-                            <label htmlFor="role">Role</label>
-                            <select
-                                id="role"
-                                name="role"
-                                value={formData.role}
-                                onChange={handleChange}
+                            <Label htmlFor="role">{t('app.userModal.role', 'Role')}</Label>
+                            <Select
+                                value={form.values.role}
+                                onValueChange={handleRoleChange}
                                 disabled={isSelf}
                             >
-                                <option value="admin">Admin - Full access</option>
-                                <option value="developer">Developer - Manage apps and deployments</option>
-                                <option value="viewer">Viewer - Read-only access</option>
-                            </select>
+                                <SelectTrigger id="role">
+                                    <SelectValue />
+                                </SelectTrigger>
+                                <SelectContent>
+                                    <SelectItem value="admin">{t('app.userModal.adminFullAccess', 'Admin - full access')}</SelectItem>
+                                    <SelectItem value="developer">{t('app.userModal.developerManageAppsAndDeployments', 'Developer - manage services and deployments')}</SelectItem>
+                                    <SelectItem value="viewer">{t('app.userModal.viewerReadOnlyAccess', 'Viewer - read-only access')}</SelectItem>
+                                </SelectContent>
+                            </Select>
                             {isSelf && (
-                                <span className="form-help">You cannot change your own role</span>
+                                <span className="form-help">{t('app.userModal.youCannotChangeYourOwnRole', 'You cannot change your own role')}</span>
                             )}
                         </div>
 
                         <div className="form-group">
                             <label className="checkbox-label">
-                                <input
-                                    type="checkbox"
+                                <Checkbox
                                     name="is_active"
-                                    checked={formData.is_active}
-                                    onChange={handleChange}
+                                    checked={form.values.is_active}
+                                    onCheckedChange={(checked) => form.setValue('is_active', Boolean(checked))}
                                     disabled={isSelf}
                                 />
-                                <span className="checkbox-text">Account is active</span>
+                                <span className="checkbox-text">{t('app.userModal.accountIsActive', 'Account is active')}</span>
                             </label>
                             {isSelf && (
-                                <span className="form-help">You cannot deactivate your own account</span>
+                                <span className="form-help">{t('app.userModal.youCannotDeactivateYourOwnAccount', 'You cannot deactivate your own account')}</span>
                             )}
                         </div>
 
                         <div className="role-descriptions">
-                            <h4>Role Permissions</h4>
+                            <h4>{t('app.userModal.rolePermissions', 'Role permissions')}</h4>
                             <div className="role-item">
-                                <span className="role-name">Admin</span>
-                                <span className="role-desc">Full system access including user management and settings</span>
+                                <span className="role-name">{t('app.userModal.admin', 'Admin')}</span>
+                                <span className="role-desc">{t('app.userModal.fullSystemAccessIncludingUserManagement', 'Full system access including user management and settings')}</span>
                             </div>
                             <div className="role-item">
-                                <span className="role-name">Developer</span>
-                                <span className="role-desc">Manage applications, deployments, databases, and domains</span>
+                                <span className="role-name">{t('app.userModal.developer', 'Developer')}</span>
+                                <span className="role-desc">{t('app.userModal.manageApplicationsDeploymentsDatabasesAndDomains', 'Manage services, deployments, databases, and domains')}</span>
                             </div>
                             <div className="role-item">
-                                <span className="role-name">Viewer</span>
-                                <span className="role-desc">Read-only access to dashboards and logs</span>
+                                <span className="role-name">{t('app.userModal.viewer', 'Viewer')}</span>
+                                <span className="role-desc">{t('app.userModal.readOnlyAccessToDashboardsAnd', 'Read-only access to dashboards and logs')}</span>
                             </div>
                         </div>
+
+                        {form.values.role !== 'admin' && (
+                            <div className="customize-permissions-section">
+                                <Button
+                                    type="button"
+                                    variant="ghost"
+                                    size="sm"
+                                    onClick={() => {
+                                        if (!showPermissions && templates[form.values.role]) {
+                                            setPermissions(templates[form.values.role]);
+                                        }
+                                        setShowPermissions(!showPermissions);
+                                    }}
+                                >
+                                    {showPermissions ? t('app.userModal.hide', 'Hide') : t('app.userModal.customize', 'Customize')} {t('common.labels.permissions', 'Permissions')}
+                                    <svg viewBox="0 0 24 24" width="14" height="14" stroke="currentColor" fill="none" strokeWidth="2">
+                                        {showPermissions
+                                            ? <polyline points="18 15 12 9 6 15"/>
+                                            : <polyline points="6 9 12 15 18 9"/>
+                                        }
+                                    </svg>
+                                </Button>
+                                {showPermissions && (
+                                    <PermissionEditor
+                                        permissions={permissions}
+                                        onChange={setPermissions}
+                                    />
+                                )}
+                            </div>
+                        )}
                     </div>
 
                     <div className="modal-footer">
-                        <button type="button" className="btn btn-ghost" onClick={onClose}>
-                            Cancel
-                        </button>
-                        <button type="submit" className="btn btn-primary" disabled={loading}>
-                            {loading ? 'Saving...' : (isEditing ? 'Save Changes' : 'Create User')}
-                        </button>
+                        <Button type="button" variant="ghost" onClick={onClose}>
+                            {t('common.actions.cancel', 'Cancel')}
+                        </Button>
+                        <Button type="submit" variant="default" disabled={form.isSubmitting}>
+                            {form.isSubmitting ? t('common.saving', 'Saving…') : (isEditing ? t('app.userModal.saveChanges', 'Save changes') : t('app.userModal.createUser', 'Create user'))}
+                        </Button>
                     </div>
                 </form>
-            </div>
-        </div>
+        </Modal>
     );
 };
 

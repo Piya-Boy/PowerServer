@@ -4,16 +4,16 @@ Security Alert Model for ServerKit.
 Stores security alerts from anomaly detection.
 """
 
-import uuid
 from datetime import datetime
 from app import db
+from app.models.mixins import uuid_pk
 
 
 class SecurityAlert(db.Model):
     """Security alerts from anomaly detection"""
     __tablename__ = 'security_alerts'
 
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = uuid_pk()
     server_id = db.Column(db.String(36), db.ForeignKey('servers.id'), nullable=True, index=True)
 
     # Alert classification
@@ -37,9 +37,9 @@ class SecurityAlert(db.Model):
     # Timestamps
     created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
     acknowledged_at = db.Column(db.DateTime)
-    acknowledged_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    acknowledged_by = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
     resolved_at = db.Column(db.DateTime)
-    resolved_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    resolved_by = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
 
     # Relationships
     server = db.relationship('Server', backref=db.backref('security_alerts', lazy='dynamic'))

@@ -9,10 +9,18 @@ Extended models for WordPress-specific functionality including:
 
 from datetime import datetime
 from app import db
-import json
+from app.models.json_column_mixin import JsonColumnMixin
+from app.models.mixins import TimestampMixin, SerializableMixin
+
+# DatabaseSnapshot + SyncJob were relocated to app/models/db_snapshot.py
+# (generic snapshot/sync machinery no longer owned by the WP
+# model file). Re-exported here so existing
+# `from app.models.wordpress_site import DatabaseSnapshot` (and SyncJob) callers
+# keep working, and so WordPressSite.to_dict can reference DatabaseSnapshot.
+from app.models.db_snapshot import DatabaseSnapshot, SyncJob  # noqa: F401
 
 
-class WordPressSite(db.Model):
+class WordPressSite(JsonColumnMixin, TimestampMixin, db.Model):
     """Extended WordPress-specific data linked to Application."""
 
     __tablename__ = 'wordpress_sites'
@@ -23,6 +31,10 @@ class WordPressSite(db.Model):
     # WordPress specifics
     wp_version = db.Column(db.String(20))
     multisite = db.Column(db.Boolean, default=False)
+    # 'subdirectory' or 'subdomain' once the site is a network. A subdomain
+    # network's vhost also answers *.<network_domain> (SiteDomainService).
+    multisite_mode = db.Column(db.String(20), nullable=True)
+    network_domain = db.Column(db.String(255), nullable=True)
     admin_user = db.Column(db.String(100))
     admin_email = db.Column(db.String(200))
 
@@ -42,7 +54,7 @@ class WordPressSite(db.Model):
 
     # Environment info
     is_production = db.Column(db.Boolean, default=True)
-    production_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=True)
+    production_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=True, index=True)
 
     # Sync settings (JSON)
     sync_config = db.Column(db.Text)  # schedule, search_replace, anonymize, etc.
@@ -62,6 +74,9 @@ class WordPressSite(db.Model):
     # Resource limits (stored as JSON for flexibility)
     resource_limits = db.Column(db.Text)  # JSON: {memory, cpus, db_memory, db_cpus}
 
+    # Tags / labels for agency organization (stored as JSON array of strings)
+    tags = db.Column(db.Text)  # JSON: ["client-acme", "retainer", "php8"]
+
     # Basic Auth
     basic_auth_enabled = db.Column(db.Boolean, default=False)
     basic_auth_user = db.Column(db.String(100))
@@ -75,13 +90,18 @@ class WordPressSite(db.Model):
     disk_usage_bytes = db.Column(db.BigInteger, default=0)
     disk_usage_updated_at = db.Column(db.DateTime)
 
+    # Vulnerability scan (#28)
+    last_vuln_scan_at = db.Column(db.DateTime)
+
+    # Safe updates (#29)
+    auto_update_schedule = db.Column(db.String(100))   # cron expression (null = off)
+    auto_update_exclude = db.Column(db.Text)           # JSON list of plugin/theme slugs to skip
+
     # Auto-sync
     auto_sync_schedule = db.Column(db.String(100))  # cron expression
     auto_sync_enabled = db.Column(db.Boolean, default=False)
 
     # Timestamps
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
     application = db.relationship('Application', backref=db.backref('wp_site', uselist=False))
@@ -91,6 +111,9 @@ class WordPressSite(db.Model):
         foreign_keys=[production_site_id]
     )
     snapshots = db.relationship('DatabaseSnapshot', backref='site', lazy='dynamic', cascade='all, delete-orphan')
+    vulnerabilities = db.relationship('WordPressVulnerability', backref='site', lazy='dynamic', cascade='all, delete-orphan')
+    update_runs = db.relationship('WordPressUpdateRun', backref='site', lazy='dynamic', cascade='all, delete-orphan')
+    reports = db.relationship('WordPressReport', backref='site', lazy='dynamic', cascade='all, delete-orphan')
     sync_jobs_as_source = db.relationship(
         'SyncJob',
         foreign_keys='SyncJob.source_site_id',
@@ -110,6 +133,8 @@ class WordPressSite(db.Model):
             'application_id': self.application_id,
             'wp_version': self.wp_version,
             'multisite': self.multisite,
+            'multisite_mode': self.multisite_mode,
+            'network_domain': self.network_domain,
             'admin_user': self.admin_user,
             'admin_email': self.admin_email,
             'db_name': self.db_name,
@@ -118,13 +143,13 @@ class WordPressSite(db.Model):
             'db_prefix': self.db_prefix,
             'git_repo_url': self.git_repo_url,
             'git_branch': self.git_branch,
-            'git_paths': json.loads(self.git_paths) if self.git_paths else None,
+            'git_paths': self._json_read('git_paths', None),
             'auto_deploy': self.auto_deploy,
             'last_deploy_commit': self.last_deploy_commit,
             'last_deploy_at': self.last_deploy_at.isoformat() if self.last_deploy_at else None,
             'is_production': self.is_production,
             'production_site_id': self.production_site_id,
-            'sync_config': json.loads(self.sync_config) if self.sync_config else None,
+            'sync_config': self._json_read('sync_config', None),
             'environment_type': self.environment_type,
             'multidev_branch': self.multidev_branch,
             'is_locked': self.is_locked,
@@ -133,7 +158,8 @@ class WordPressSite(db.Model):
             'lock_expires_at': self.lock_expires_at.isoformat() if self.lock_expires_at else None,
             'compose_project_name': self.compose_project_name,
             'container_prefix': self.container_prefix,
-            'resource_limits': json.loads(self.resource_limits) if self.resource_limits else None,
+            'resource_limits': self._json_read('resource_limits', None),
+            'tags': self._json_read('tags', []),
             'basic_auth_enabled': self.basic_auth_enabled,
             'basic_auth_user': self.basic_auth_user,
             'health_status': self.health_status,
@@ -141,6 +167,9 @@ class WordPressSite(db.Model):
             'disk_usage_bytes': self.disk_usage_bytes,
             'disk_usage_human': DatabaseSnapshot._format_size(self.disk_usage_bytes) if self.disk_usage_bytes else None,
             'disk_usage_updated_at': self.disk_usage_updated_at.isoformat() if self.disk_usage_updated_at else None,
+            'last_vuln_scan_at': self.last_vuln_scan_at.isoformat() if self.last_vuln_scan_at else None,
+            'auto_update_schedule': self.auto_update_schedule,
+            'auto_update_exclude': self._json_read('auto_update_exclude', []),
             'auto_sync_schedule': self.auto_sync_schedule,
             'auto_sync_enabled': self.auto_sync_enabled,
             'created_at': self.created_at.isoformat() if self.created_at else None,
@@ -170,128 +199,110 @@ class WordPressSite(db.Model):
         return f'<WordPressSite {self.id} app={self.application_id}>'
 
 
-class DatabaseSnapshot(db.Model):
-    """Point-in-time database snapshots for WordPress sites."""
+class WordPressVulnerability(SerializableMixin, db.Model):
+    """A known vulnerability found in a WordPress site's plugin, theme, or core."""
 
-    __tablename__ = 'database_snapshots'
+    __tablename__ = 'wordpress_vulnerabilities'
 
     id = db.Column(db.Integer, primary_key=True)
-    site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False)
+    site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False, index=True)
 
-    # Snapshot info
-    name = db.Column(db.String(200), nullable=False)
-    description = db.Column(db.Text)
-    tag = db.Column(db.String(100))  # e.g., 'pre-deploy', 'v1.2.0', 'auto-nightly'
+    # What is affected
+    source = db.Column(db.String(20), nullable=False)   # 'core' | 'plugin' | 'theme'
+    slug = db.Column(db.String(200))                    # directory slug ('' for core)
+    name = db.Column(db.String(255))                    # display name
+    installed_version = db.Column(db.String(50))
 
-    # File info
-    file_path = db.Column(db.String(500), nullable=False)
-    size_bytes = db.Column(db.BigInteger, default=0)
-    compressed = db.Column(db.Boolean, default=True)
+    # The advisory
+    advisory_id = db.Column(db.String(100))             # CVE id / WPVulnerability uuid
+    title = db.Column(db.Text)
+    severity = db.Column(db.String(20), default='unknown')  # critical|high|medium|low|unknown
+    cvss_score = db.Column(db.String(10))
+    fixed_in = db.Column(db.String(50))                 # version the fix landed in (None if unfixed)
+    reference_url = db.Column(db.String(500))
 
-    # Git context (optional)
-    commit_sha = db.Column(db.String(40))  # Git commit at snapshot time
-    commit_message = db.Column(db.Text)
+    detected_at = db.Column(db.DateTime, default=datetime.utcnow)
 
-    # Metadata
-    tables_included = db.Column(db.Text)  # JSON list of tables
-    row_count = db.Column(db.Integer)
 
-    # Status
-    status = db.Column(db.String(20), default='completed')  # creating, completed, failed, deleted
-    error_message = db.Column(db.Text)
+    def __repr__(self):
+        return f'<WordPressVulnerability {self.id} {self.source}:{self.slug} {self.severity}>'
 
-    # Timestamps
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    expires_at = db.Column(db.DateTime)  # Auto-cleanup date
+
+class WordPressUpdateRun(JsonColumnMixin, db.Model):
+    """A record of a safe-update run: snapshot -> update -> health-check -> rollback."""
+
+    __tablename__ = 'wordpress_update_runs'
+
+    id = db.Column(db.Integer, primary_key=True)
+    site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False, index=True)
+
+    status = db.Column(db.String(20), default='running')   # running|completed|rolled_back|failed
+    trigger = db.Column(db.String(20), default='manual')   # manual|scheduled
+    # JSON: {targets, excluded, updated:[{type,slug,from,to}], health_before, health_after, rolled_back}
+    details = db.Column(db.Text)
+    error = db.Column(db.Text)
+
+    started_at = db.Column(db.DateTime, default=datetime.utcnow)
+    finished_at = db.Column(db.DateTime)
 
     def to_dict(self):
         return {
             'id': self.id,
             'site_id': self.site_id,
-            'name': self.name,
-            'description': self.description,
-            'tag': self.tag,
-            'file_path': self.file_path,
-            'size_bytes': self.size_bytes,
-            'size_human': self._format_size(self.size_bytes),
-            'compressed': self.compressed,
-            'commit_sha': self.commit_sha,
-            'commit_message': self.commit_message,
-            'tables_included': json.loads(self.tables_included) if self.tables_included else None,
-            'row_count': self.row_count,
             'status': self.status,
-            'error_message': self.error_message,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
+            'trigger': self.trigger,
+            'details': self._json_read('details'),
+            'error': self.error,
+            'started_at': self.started_at.isoformat() if self.started_at else None,
+            'finished_at': self.finished_at.isoformat() if self.finished_at else None,
         }
 
-    @staticmethod
-    def _format_size(size_bytes):
-        if not size_bytes:
-            return '0 B'
-        for unit in ['B', 'KB', 'MB', 'GB']:
-            if size_bytes < 1024:
-                return f'{size_bytes:.1f} {unit}'
-            size_bytes /= 1024
-        return f'{size_bytes:.1f} TB'
-
     def __repr__(self):
-        return f'<DatabaseSnapshot {self.id} "{self.name}">'
+        return f'<WordPressUpdateRun {self.id} site={self.site_id} {self.status}>'
 
 
-class SyncJob(db.Model):
-    """Scheduled database synchronization jobs between WordPress environments."""
+class WordPressReport(JsonColumnMixin, db.Model):
+    """A persisted monthly client report for a WordPress site (#33 — agency
+    reports slice): a point-in-time snapshot of the site's uptime, incidents,
+    update runs, backups, and security posture for one calendar month.
 
-    __tablename__ = 'sync_jobs'
+    Why this is persisted rather than computed live on every view: some of the
+    underlying sources are point-in-time, not historical. Vulnerability findings
+    (#28) are deleted-and-replaced on each scan, and the live health/disk values
+    only reflect "now" — so a report regenerated months later would otherwise
+    show the wrong month's posture. Generating a report snapshots the computed
+    aggregates into `data` here, so the historical record stays truthful. The
+    true-historical sources (HealthCheck uptime samples #26, WordPressUpdateRun
+    #29, DatabaseSnapshot backups) are re-aggregated from their own tables for
+    the month at generation time.
+    """
+
+    __tablename__ = 'wordpress_reports'
 
     id = db.Column(db.Integer, primary_key=True)
+    site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False, index=True)
 
-    # Source and target sites
-    source_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False)
-    target_site_id = db.Column(db.Integer, db.ForeignKey('wordpress_sites.id'), nullable=False)
+    # Calendar-month window (naive UTC, matching every other timestamp in the app).
+    # period_label is "YYYY-MM" and is unique per site (regenerating replaces the row).
+    period_label = db.Column(db.String(7), nullable=False)   # e.g. "2026-05"
+    period_start = db.Column(db.DateTime, nullable=False)     # first of month, 00:00 UTC
+    period_end = db.Column(db.DateTime, nullable=False)       # first of next month (exclusive)
 
-    # Job name
-    name = db.Column(db.String(200))
+    # The full aggregated payload (JSON). Schema is owned by WpReportsService.
+    data = db.Column(db.Text)
 
-    # Schedule (cron expression)
-    schedule = db.Column(db.String(100))  # e.g., "0 3 * * 0" = Sunday 3 AM
-    enabled = db.Column(db.Boolean, default=True)
-
-    # Configuration (JSON)
-    config = db.Column(db.Text)  # search_replace, anonymize, exclude_tables, truncate_tables
-
-    # Execution tracking
-    last_run = db.Column(db.DateTime)
-    last_run_status = db.Column(db.String(20))  # success, failed, running
-    last_run_duration = db.Column(db.Integer)  # seconds
-    last_run_error = db.Column(db.Text)
-    next_run = db.Column(db.DateTime)
-    run_count = db.Column(db.Integer, default=0)
-
-    # Timestamps
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    generated_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     def to_dict(self):
         return {
             'id': self.id,
-            'name': self.name,
-            'source_site_id': self.source_site_id,
-            'target_site_id': self.target_site_id,
-            'schedule': self.schedule,
-            'enabled': self.enabled,
-            'config': json.loads(self.config) if self.config else None,
-            'last_run': self.last_run.isoformat() if self.last_run else None,
-            'last_run_status': self.last_run_status,
-            'last_run_duration': self.last_run_duration,
-            'last_run_error': self.last_run_error,
-            'next_run': self.next_run.isoformat() if self.next_run else None,
-            'run_count': self.run_count,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
-            'source_site': self.source_site.to_dict() if self.source_site else None,
-            'target_site': self.target_site.to_dict() if self.target_site else None,
+            'site_id': self.site_id,
+            'period_label': self.period_label,
+            'period_start': self.period_start.isoformat() if self.period_start else None,
+            'period_end': self.period_end.isoformat() if self.period_end else None,
+            'data': self._json_read('data'),
+            'generated_at': self.generated_at.isoformat() if self.generated_at else None,
         }
 
     def __repr__(self):
-        return f'<SyncJob {self.id} {self.source_site_id}->{self.target_site_id}>'
+        return f'<WordPressReport {self.id} site={self.site_id} {self.period_label}>'

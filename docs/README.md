@@ -8,10 +8,16 @@ Welcome to the ServerKit documentation. This guide will help you install, config
 
 | Document | Description |
 |----------|-------------|
+| [Video: template to live app](https://youtu.be/TXfXFz6bVjs) | Watch a 4-minute AgentSite deployment through the template catalog and live Deploy Console |
+| [Video: deploy a Git repository](https://youtu.be/Fv28qMERYDU) | Connect a repository, review detected settings and deploy through the three-step New Service wizard |
 | [Installation Guide](INSTALLATION.md) | Complete setup instructions for Docker and manual installation |
-| [Deployment Guide](DEPLOYMENT.md) | Production deployment, CLI commands, and configuration |
-| [API Reference](API.md) | REST API documentation with examples |
+| [Agent permission levels](AGENT_PERMISSION_LEVELS.md) | Monitor / Protect / Full: what each allows and how to change it |
+| [Architecture](ARCHITECTURE.md) | System design, request flow, and diagrams |
+| [Deployment Guide](DEPLOYMENT.md) | Production deployment, CLI commands, configuration, and starting a Laravel project from the framework picker |
+| [Local Development](LOCAL_DEVELOPMENT.md) | Run the panel locally for development |
+| [API Reference](API.md) | Curated REST API examples (see note below about auto-generated docs) |
 | [Multi-Environment Guide](MULTI_ENVIRONMENT.md) | Set up prod/dev WordPress pairs with shared database |
+| [Multi-Server & Agent](https://github.com/jhd3197/serverkit-agent/blob/main/README.md) | Install the agent and connect remote servers (see also [pairing](pairing.md)) |
 
 ---
 
@@ -23,14 +29,15 @@ Choose your preferred installation method:
 
 - **[Docker Installation](INSTALLATION.md#quick-install-docker)** (Recommended) - Get started in minutes
 - **[Manual Installation](INSTALLATION.md#manual-installation)** - Full control over the setup
-- **[One-Line Install](../README.md#option-2-one-line-install-ubuntu)** - Quick Ubuntu script
+- **[One-Line Install](../README.md#-quick-start)** - One-line installer for Ubuntu, Debian, Fedora, and RHEL/Rocky/AlmaLinux
 
 ### 2. Initial Setup
 
 After installation:
 
 1. Access ServerKit at `http://your-server-ip`
-2. Create your admin account (first user becomes admin)
+2. Create your admin account with the setup code the installer printed
+   (`serverkit setup-code` shows it again; the first user becomes admin)
 3. [Enable Two-Factor Authentication](INSTALLATION.md#enable-two-factor-authentication)
 4. [Configure Notifications](INSTALLATION.md#configure-notification-webhooks)
 
@@ -64,7 +71,7 @@ Each application includes:
 
 ### Multi-Environment Support
 
-ServerKit v1.1 introduces **multi-environment linking** for WordPress and other applications:
+ServerKit supports **multi-environment linking** for WordPress and other applications:
 
 - **Production/Development Pairs** - Link apps as prod/dev environments
 - **Shared Database** - Both environments can share the same MySQL database with different table prefixes
@@ -202,23 +209,56 @@ See [Deployment Guide](DEPLOYMENT.md) for complete CLI documentation.
 
 ServerKit provides a REST API for automation and integration.
 
-**Base URL:** `http://localhost:5000/api/v1`
+**Base URL:** `http://localhost:47927/api/v1`
 
 **Authentication:** JWT Bearer tokens
 
 Quick example:
 ```bash
 # Login
-curl -X POST http://localhost:5000/api/v1/auth/login \
+curl -X POST http://localhost:47927/api/v1/auth/login \
   -H "Content-Type: application/json" \
   -d '{"username": "admin", "password": "password"}'
 
 # Use token
-curl http://localhost:5000/api/v1/system/stats \
+curl http://localhost:47927/api/v1/system/stats \
   -H "Authorization: Bearer <token>"
 ```
 
-See [API Reference](API.md) for complete documentation.
+See [API Reference](API.md) for curated examples.
+
+> **Auto-generated API docs:** the running panel generates an OpenAPI 3.0 spec from
+> the actual routes and serves Swagger UI at **`/api/v1/docs`** (raw spec at
+> `/api/v1/docs/openapi.json`). That is always in sync with the code — prefer it
+> over `API.md` when the two disagree.
+
+---
+
+## Documentation Map
+
+The `docs/` folder mixes three audiences. Use this map to find what you need:
+
+**User / operator docs** (stable, safe to rely on):
+[Installation](INSTALLATION.md) · [Deployment](DEPLOYMENT.md) ·
+[Local Development](LOCAL_DEVELOPMENT.md) · [Architecture](ARCHITECTURE.md) ·
+[Backup & Protection](BACKUP_PROTECTION.md) ·
+[Multi-Environment](MULTI_ENVIRONMENT.md) · [Agent Pairing](pairing.md) ·
+[MCP Server Access](MCP_SERVER_ACCESS.md) ·
+[Cloudflare Token Scopes](CLOUDFLARE_TOKEN_SCOPES.md) ·
+[Coexistence](COEXISTENCE.md) · [Runbooks](runbooks/)
+
+**Extension & platform author docs**:
+[Extensions](EXTENSIONS.md) · [Extensions CI](EXTENSIONS_CI.md) ·
+[Extensions Registry](EXTENSIONS_REGISTRY.md) · [Registries](REGISTRIES.md) ·
+[serverkit.yaml](SERVERKIT_YAML.md) ·
+[Template Catalog Schema](TEMPLATE_CATALOG_SCHEMA.md) · [Theming](THEMING.md) ·
+[Fleet Contract](FLEET_CONTRACT.md) · [Workspace Scoping](WORKSPACE_SCOPING.md) ·
+[Notifications Contract](NOTIFICATIONS_CONTRACT.md) · [ADRs](adr/)
+
+**Internal working docs** (dev plans, specs, audits — may be stale or
+aspirational, not user documentation):
+[plans/](plans/) · [audits/](audits/) · roadmap and spec files at this level
+(`*_ROADMAP.md`, `*_SPEC.md`, `ENHANCEMENTS.md`, `NEW_FEATURES.md`, etc.)
 
 ---
 
@@ -229,7 +269,7 @@ See [API Reference](API.md) for complete documentation.
 **Container won't start:**
 ```bash
 docker compose logs backend
-sudo lsof -i :5000
+sudo lsof -i :47927
 ```
 
 **502 Bad Gateway:**
@@ -267,5 +307,5 @@ See [Installation Guide - Troubleshooting](INSTALLATION.md#troubleshooting) for 
 
 <p align="center">
   <strong>ServerKit Documentation</strong><br>
-  Version 0.9.0
+  Version 1.6.7
 </p>

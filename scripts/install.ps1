@@ -1,4 +1,16 @@
 #Requires -RunAsAdministrator
+#
+# ---------------------------------------------------------------------------
+# CANONICAL SOURCE: jhd3197/serverkit-agent -> install.ps1
+#
+# This file is VENDORED into the panel repo at ServerKit/scripts/install.ps1,
+# which is the copy the panel serves at GET /api/v1/servers/install.ps1 (it has
+# to exist on the panel's own disk, so the panel cannot simply link to it).
+#
+# Edit it in the agent repo, then re-vendor with ServerKit's
+# scripts/sync-agent-installers.sh. Do not patch one copy only -- see the note
+# in install.sh; ServerKit's nightly CI fails on any drift.
+# ---------------------------------------------------------------------------
 <#
 .SYNOPSIS
     ServerKit Agent Installation Script for Windows
@@ -18,11 +30,24 @@
 .PARAMETER Version
     Specific agent version to install (optional, defaults to latest)
 
+.PARAMETER Level
+    Permission level: monitor (report-only, no inbound commands), protect
+    (security actions only) or full (everything). If omitted: a menu on an
+    interactive console, otherwise full with a warning.
+
+.PARAMETER Reconfigure
+    Required to change the level of an already-installed agent.
+
+.PARAMETER Yes
+    Skip the typed confirmation when reconfiguring.
+
 .EXAMPLE
     .\install.ps1 -Token "sk_reg_xxx" -Server "https://your-serverkit.com"
 
 .EXAMPLE
-    irm https://your-serverkit.com/install.ps1 | iex; Install-ServerKitAgent -Token "sk_reg_xxx" -Server "https://your-serverkit.com"
+    # The panel serves this at /api/v1/servers/install.ps1, not at the domain
+    # root -- the root of a ServerKit domain is the panel UI.
+    irm https://your-serverkit.com/api/v1/servers/install.ps1 | iex; Install-ServerKitAgent -Token "sk_reg_xxx" -Server "https://your-serverkit.com"
 
 .NOTES
     Requires Administrator privileges.
@@ -39,14 +64,25 @@ param(
     [string]$Name,
 
     [Parameter(Mandatory=$false)]
-    [string]$Version = "latest"
+    [string]$Version = "latest",
+
+    [Parameter(Mandatory=$false)]
+    [ValidateSet("monitor", "protect", "full")]
+    [string]$Level,
+
+    [switch]$Reconfigure,
+
+    [switch]$Yes
 )
 
 # Configuration
 $InstallDir = "$env:ProgramFiles\ServerKit"
-$ConfigDir = "$env:ProgramData\ServerKit"
+$ConfigDir = "$env:ProgramData\ServerKit\Agent"
+$LogDir = "$env:ProgramData\ServerKit\Agent\logs"
 $ServiceName = "ServerKitAgent"
-$GitHubRepo = "serverkit/serverkit"
+# The agent has its own repo and its own vX.Y.Z releases; it no longer ships
+# from the panel monorepo.
+$GitHubRepo = "jhd3197/serverkit-agent"
 $AgentBinary = "serverkit-agent.exe"
 
 # Colors
@@ -84,7 +120,10 @@ function Get-LatestVersion {
         try {
             $releases = Invoke-RestMethod -Uri "https://api.github.com/repos/$GitHubRepo/releases" -Method Get
             foreach ($release in $releases) {
-                if ($release.tag_name -match "^agent-v(.+)$") {
+                # Plain vX.Y.Z in the dedicated agent repo (it used to be
+                # `agent-v*` back when the agent shipped from the panel monorepo).
+                # Requiring a digit skips the malformed release tagged just "v".
+                if ($release.tag_name -match "^v(\d.*)$") {
                     $script:Version = $Matches[1]
                     Write-ColorOutput "Latest version: v$Version" "Info"
                     return
@@ -106,7 +145,7 @@ function Install-Agent {
     $tempDir = Join-Path $env:TEMP "serverkit-install-$(Get-Random)"
     New-Item -ItemType Directory -Path $tempDir -Force | Out-Null
 
-    $downloadUrl = "https://github.com/$GitHubRepo/releases/download/agent-v$Version/serverkit-agent-$Version-windows-amd64.zip"
+    $downloadUrl = "https://github.com/$GitHubRepo/releases/download/v$Version/serverkit-agent-$Version-windows-amd64.zip"
     $archivePath = Join-Path $tempDir "serverkit-agent.zip"
 
     try {
@@ -141,27 +180,87 @@ function Install-Agent {
 }
 
 function New-ConfigDirectory {
-    Write-ColorOutput "Creating configuration directory..." "Info"
+    Write-ColorOutput "Creating configuration and log directories..." "Info"
 
     if (-not (Test-Path $ConfigDir)) {
         New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
     }
+
+    if (-not (Test-Path $LogDir)) {
+        New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+    }
+}
+
+# Level recorded in an existing config ("" when none; no key = legacy = full).
+function Get-InstalledLevel {
+    $cfg = Join-Path $ConfigDir "config.yaml"
+    if (-not (Test-Path $cfg)) { return "" }
+    $m = Select-String -Path $cfg -Pattern '^\s+level:\s*"?(\w+)"?' | Select-Object -First 1
+    if ($m) { return $m.Matches[0].Groups[1].Value }
+    return "full"
+}
+
+# Refuses to silently change an installed agent's level; returns the level to use.
+function Resolve-Level {
+    param([string]$Level, [bool]$Reconfigure, [bool]$Yes)
+
+    $current = Get-InstalledLevel
+    if ($current) {
+        if (-not $Level) { return $current }
+        if ($Level -eq $current) { return $Level }
+        if (-not $Reconfigure) {
+            Write-ColorOutput "This agent is already installed at level '$current'. Re-run with -Reconfigure to change it to '$Level'." "Error"
+            exit 1
+        }
+        if (-not $Yes) {
+            $answer = Read-Host "Changing level $current -> $Level. Type '$Level' to confirm"
+            if ($answer -ne $Level) {
+                Write-ColorOutput "Confirmation did not match; permission level unchanged (use -Yes for scripted use)" "Error"
+                exit 1
+            }
+        }
+        $script:ChangeLevelFrom = $current
+        return $Level
+    }
+    if ($Level) { return $Level }
+    if ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected) {
+        Write-Host ""
+        Write-Host "  Choose what this agent may do on this server:"
+        Write-Host "    1) monitor  report-only, accepts no commands from the panel"
+        Write-Host "    2) protect  security actions only (firewall, fail2ban, CrowdSec, origin lock)"
+        Write-Host "    3) full     everything"
+        switch (Read-Host "  Selection [1-3]") {
+            "1" { return "monitor" }
+            "2" { return "protect" }
+            "3" { return "full" }
+            default { Write-ColorOutput "Invalid selection" "Error"; exit 1 }
+        }
+    }
+    Write-ColorOutput "No -Level given and no console: defaulting to FULL control. Pass -Level monitor|protect|full to choose." "Warning"
+    return "full"
 }
 
 function Register-Agent {
     param(
         [string]$Token,
         [string]$Server,
-        [string]$Name
+        [string]$Name,
+        [string]$Level
     )
 
     Write-ColorOutput "Registering agent with ServerKit..." "Info"
 
     $agentPath = Join-Path $InstallDir $AgentBinary
-    $arguments = @("register", "--token", $Token, "--server", $Server)
+    $configPath = Join-Path $ConfigDir "config.yaml"
+    $arguments = @("--config", $configPath, "register", "--token", $Token, "--server", $Server)
 
     if ($Name) {
         $arguments += @("--name", $Name)
+    }
+    $arguments += @("--level", $Level)
+
+    if ($script:ChangeLevelFrom) {
+        Start-Process -FilePath $agentPath -ArgumentList @("--config", $configPath, "permissions", "set", $Level, "--yes") -Wait -NoNewWindow | Out-Null
     }
 
     try {
@@ -181,6 +280,7 @@ function Install-WindowsService {
     Write-ColorOutput "Installing Windows service..." "Info"
 
     $agentPath = Join-Path $InstallDir $AgentBinary
+    $configPath = Join-Path $ConfigDir "config.yaml"
 
     # Check if service already exists
     $existingService = Get-Service -Name $ServiceName -ErrorAction SilentlyContinue
@@ -196,7 +296,7 @@ function Install-WindowsService {
     }
 
     # Create the service using sc.exe
-    $binPath = "`"$agentPath`" start"
+    $binPath = "`"$agentPath`" --config `"$configPath`" start"
     $result = sc.exe create $ServiceName binPath= $binPath start= auto DisplayName= "ServerKit Agent"
 
     if ($LASTEXITCODE -ne 0) {
@@ -281,7 +381,15 @@ function Install-ServerKitAgent {
         [string]$Name,
 
         [Parameter(Mandatory=$false)]
-        [string]$Version = "latest"
+        [string]$Version = "latest",
+
+        [Parameter(Mandatory=$false)]
+        [ValidateSet("monitor", "protect", "full")]
+        [string]$Level,
+
+        [switch]$Reconfigure,
+
+        [switch]$Yes
     )
 
     # Update script-level variables
@@ -295,19 +403,30 @@ function Install-ServerKitAgent {
         exit 1
     }
 
+    $Level = Resolve-Level -Level $Level -Reconfigure $Reconfigure.IsPresent -Yes $Yes.IsPresent
+
     Get-LatestVersion
     Install-Agent
     New-ConfigDirectory
-    Register-Agent -Token $Token -Server $Server -Name $Name
+    Register-Agent -Token $Token -Server $Server -Name $Name -Level $Level
     Install-WindowsService
     Start-AgentService
     Add-ToPath
     Write-SuccessMessage
+    Write-Host "Permission level: $($Level.ToUpper())" -ForegroundColor Yellow
+    switch ($Level) {
+        "monitor" { Write-Host "  Report-only: this agent sends metrics out and accepts NO commands." }
+        "protect" { Write-Host "  Security actions only (firewall, fail2ban, CrowdSec, origin lock)." }
+        default   { Write-Host "  Full control: the panel can run any supported action." }
+    }
+    Write-Host "  Change it (elevated prompt, this machine only):"
+    Write-Host "    & '$InstallDir\$AgentBinary' permissions set <monitor|protect|full>"
+    Write-Host ""
 }
 
 # Direct execution with parameters
 if ($Token -and $Server) {
-    Install-ServerKitAgent -Token $Token -Server $Server -Name $Name -Version $Version
+    Install-ServerKitAgent -Token $Token -Server $Server -Name $Name -Version $Version -Level $Level -Reconfigure:$Reconfigure -Yes:$Yes
 }
 elseif ($PSBoundParameters.Count -gt 0) {
     Write-ColorOutput "Both -Token and -Server parameters are required" "Error"

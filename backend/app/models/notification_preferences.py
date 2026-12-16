@@ -6,10 +6,12 @@ Stores per-user notification preferences for receiving alerts.
 
 from datetime import datetime
 from app import db
+from app.models.mixins import TimestampMixin
+from app.models.json_column_mixin import JsonColumnMixin
 import json
 
 
-class NotificationPreferences(db.Model):
+class NotificationPreferences(TimestampMixin, JsonColumnMixin, db.Model):
     __tablename__ = 'notification_preferences'
 
     id = db.Column(db.Integer, primary_key=True)
@@ -39,23 +41,33 @@ class NotificationPreferences(db.Model):
     # JSON object with category: boolean
     categories = db.Column(db.Text, default='{"system": true, "security": true, "backups": true, "apps": true}')
 
+    # Digest rollup cadence: 'off' | 'daily' | 'weekly'.
+    # Default 'off' preserves immediate-send back-compat (digests are opt-in).
+    # Backed by migration 060; the digest job (app/notifications/digest.py)
+    # batches this user's `queued_digest` deliveries into one branded email.
+    digest_cadence = db.Column(db.String(12), default='off')
+    digest_last_sent_at = db.Column(db.DateTime, nullable=True)
+
+    # Per-event channel overrides:
+    # {"<event_key>": {"<channel>": bool}}. The resolution/catalog surface was
+    # lost in the 2026-07 data loss; the column stays mapped so migration
+    # 059's data survives and the schema matches the migrations
+    # (test_migration_schema_drift) until the feature is rebuilt.
+    events_json = db.Column(db.Text, nullable=True, default='{}',
+                            server_default='{}')
+
     # Quiet hours (don't send non-critical notifications during these hours)
     quiet_hours_enabled = db.Column(db.Boolean, default=False)
     quiet_hours_start = db.Column(db.String(5), default='22:00')  # HH:MM format
     quiet_hours_end = db.Column(db.String(5), default='08:00')
 
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationship
     user = db.relationship('User', backref=db.backref('notification_preferences', uselist=False))
 
     def get_channels(self):
         """Get the list of enabled channels."""
-        try:
-            return json.loads(self.channels) if self.channels else ['email']
-        except (json.JSONDecodeError, TypeError):
-            return ['email']
+        return self._json_read('channels', ['email'])
 
     def set_channels(self, channels_list):
         """Set the list of enabled channels."""
@@ -63,10 +75,7 @@ class NotificationPreferences(db.Model):
 
     def get_severities(self):
         """Get the list of enabled severity levels."""
-        try:
-            return json.loads(self.severities) if self.severities else ['critical', 'warning']
-        except (json.JSONDecodeError, TypeError):
-            return ['critical', 'warning']
+        return self._json_read('severities', ['critical', 'warning'])
 
     def set_severities(self, severities_list):
         """Set the list of enabled severity levels."""
@@ -74,15 +83,12 @@ class NotificationPreferences(db.Model):
 
     def get_categories(self):
         """Get notification category preferences."""
-        try:
-            return json.loads(self.categories) if self.categories else {
-                'system': True,
-                'security': True,
-                'backups': True,
-                'apps': True
-            }
-        except (json.JSONDecodeError, TypeError):
-            return {'system': True, 'security': True, 'backups': True, 'apps': True}
+        return self._json_read('categories', {
+            'system': True,
+            'security': True,
+            'backups': True,
+            'apps': True,
+        })
 
     def set_categories(self, categories_dict):
         """Set notification category preferences."""
@@ -100,6 +106,8 @@ class NotificationPreferences(db.Model):
             'discord_webhook': self.discord_webhook[:30] + '...' if self.discord_webhook and len(self.discord_webhook) > 30 else self.discord_webhook,
             'telegram_chat_id': self.telegram_chat_id,
             'categories': self.get_categories(),
+            'digest_cadence': self.digest_cadence or 'off',
+            'digest_last_sent_at': self.digest_last_sent_at.isoformat() if self.digest_last_sent_at else None,
             'quiet_hours': {
                 'enabled': self.quiet_hours_enabled,
                 'start': self.quiet_hours_start,

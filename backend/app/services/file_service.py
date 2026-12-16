@@ -24,13 +24,72 @@ else:
     grp = None 
 
 from app import paths
+from app.exceptions import (
+    ConflictError,
+    NotFoundError,
+    PermissionDeniedError,
+    ValidationError,
+)
+from app.utils.formatting import format_bytes
+
+
+def _install_roots(install_dir: str) -> List[str]:
+    """*install_dir* plus its blue/green sibling when it is an update slot.
+
+    Updates install into the idle slot (``/opt/serverkit-a`` / ``-b``) and
+    flip the ``/opt/serverkit`` symlink, so the previous version — with its
+    own ``.env`` and JWT key — stays on disk next to the running one.
+    Protecting only the running slot leaves that copy readable.
+    """
+    roots = [install_dir]
+    parent, name = os.path.split(install_dir)
+    if name.endswith(('-a', '-b')):
+        base = name[:-2]
+        roots += [os.path.join(parent, f'{base}-{s}') for s in ('a', 'b')
+                  if f'{base}-{s}' != name]
+    return roots
 
 
 class FileService:
     """Service for file system operations."""
 
-    # Allowed root directories for browsing (security)
-    ALLOWED_ROOTS = ['/home', '/var/www', '/opt', '/srv', '/var/log', paths.SERVERKIT_DIR]
+    # Allowed root directories for browsing (security). Reachability is gated
+    # here; mutation is gated again by READ_ONLY_ROOTS below, by the
+    # files.write RBAC permission, and by the OS's own permissions.
+    # /etc/nginx backs the File Manager's "Web config" shortcut; it is only
+    # this subtree, not /etc — panel-internal paths stay blocked by
+    # PROTECTED_ROOTS below regardless (GHSA-rm3m-9mvw-68fh).
+    ALLOWED_ROOTS = ['/home', '/var/www', '/opt', '/srv', '/var/log', '/etc/nginx', paths.SERVERKIT_DIR]
+
+    # Roots that may be browsed and read but never modified through the file
+    # manager. Reading the effective nginx configuration is the point of the
+    # "Web config" shortcut; hand-editing it from here is not. The panel
+    # generates these vhosts itself, so a manual edit is overwritten without
+    # warning on the next domain change, and an editable /etc/nginx would hand
+    # anyone holding files.write a root-owned config that the panel itself
+    # reloads. Config changes belong to the nginx/domain surfaces, which
+    # regenerate and validate. Order matters: a read-only root only takes
+    # effect while it is also inside ALLOWED_ROOTS.
+    READ_ONLY_ROOTS = ['/etc/nginx']
+
+    # Panel-internal directories that must NEVER be reachable through the file
+    # manager, for any role. The backend .env (JWT_SECRET_KEY, encryption key,
+    # DB creds), the SQLite instance dir and the generated deploy config all
+    # live here; on the documented install.sh layout the install dir sits under
+    # the allowed root /opt, so without this exclusion any user with files.read
+    # (including the default viewer role) could read the panel's own secrets
+    # and forge admin sessions (GHSA-rm3m-9mvw-68fh).
+    # __file__ = <install>/backend/app/services/file_service.py — two levels up
+    # is the backend dir, three is the install root. Getting this wrong by one
+    # level silently un-protects <install>/.env and frontend/dist.
+    _BACKEND_DIR = os.path.realpath(
+        os.path.join(os.path.dirname(__file__), '..', '..'))
+    _INSTALL_DIR = os.path.realpath(os.path.join(_BACKEND_DIR, '..'))
+    PROTECTED_ROOTS = [
+        *_install_roots(_INSTALL_DIR),
+        _BACKEND_DIR,  # covers flat layouts (e.g. code at /app, install=/ inert)
+        os.path.realpath(paths.SERVERKIT_CONFIG_DIR),
+    ]
 
     # File extensions that can be edited in browser
     EDITABLE_EXTENSIONS = {
@@ -48,12 +107,65 @@ class FileService:
 
     @classmethod
     def is_path_allowed(cls, path: str) -> bool:
-        """Check if path is within allowed directories."""
+        """Check if path is within allowed directories and not panel-internal."""
         try:
             real_path = os.path.realpath(path)
-            return any(real_path.startswith(root) for root in cls.ALLOWED_ROOTS)
+            if any(real_path == root or real_path.startswith(root + os.sep)
+                   for root in cls.PROTECTED_ROOTS):
+                return False
+            return any(real_path == root or real_path.startswith(root + os.sep)
+                       for root in cls.ALLOWED_ROOTS)
         except (ValueError, OSError):
             return False
+
+    @classmethod
+    def is_path_readonly(cls, path: str) -> bool:
+        """True when *path* sits inside a browse-but-don't-touch root."""
+        try:
+            real_path = os.path.realpath(path)
+        except (ValueError, OSError):
+            return True
+        return any(real_path == root or real_path.startswith(root + os.sep)
+                   for root in cls.READ_ONLY_ROOTS)
+
+    @classmethod
+    def is_path_writable(cls, path: str) -> bool:
+        """Allowed *and* not read-only. Every mutating operation gates on this
+        rather than on is_path_allowed, so adding a root to READ_ONLY_ROOTS is
+        enough to make the whole write surface refuse it."""
+        return cls.is_path_allowed(path) and not cls.is_path_readonly(path)
+
+    # Denial reasons, kept identical in shape to the pre-existing messages so
+    # the frontend's error rendering is unchanged.
+    _DENIED = 'Access denied: path not in allowed directories'
+    _READONLY = ('Access denied: this location is read-only in the file '
+                 'manager — edit it through the panel surface that owns it')
+
+    @classmethod
+    def _require_allowed(cls, path: str) -> None:
+        """Raise unless *path* is inside an allowed root."""
+        if not cls.is_path_allowed(path):
+            raise PermissionDeniedError(cls._DENIED)
+
+    @classmethod
+    def _require_no_protected_inside(cls, path: str) -> None:
+        """Raise when a protected root sits inside *path*. The path checks only
+        look at the path itself, so copying, moving or deleting a parent such
+        as /opt would otherwise carry the panel's .env along with it."""
+        try:
+            real_path = os.path.realpath(path)
+        except (ValueError, OSError):
+            raise PermissionDeniedError(cls._DENIED)
+        prefix = real_path.rstrip(os.sep) + os.sep
+        if any(root.startswith(prefix) for root in cls.PROTECTED_ROOTS):
+            raise PermissionDeniedError(cls._DENIED)
+
+    @classmethod
+    def _require_writable(cls, path: str) -> None:
+        """Raise unless a mutating operation may touch *path*."""
+        cls._require_allowed(path)
+        if cls.is_path_readonly(path):
+            raise PermissionDeniedError(cls._READONLY)
 
     @classmethod
     def get_file_info(cls, path: str) -> Optional[Dict]:
@@ -119,13 +231,13 @@ class FileService:
     def list_directory(cls, path: str, show_hidden: bool = False) -> Dict:
         """List contents of a directory."""
         if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+            raise PermissionDeniedError(cls._DENIED)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'Directory not found'}
+            raise NotFoundError('Directory not found')
 
         if not os.path.isdir(path):
-            return {'success': False, 'error': 'Not a directory'}
+            raise ValidationError('Not a directory')
 
         try:
             entries = []
@@ -147,67 +259,59 @@ class FileService:
                 parent = None
 
             return {
-                'success': True,
                 'path': path,
                 'parent': parent,
                 'entries': entries,
                 'total': len(entries)
             }
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def read_file(cls, path: str) -> Dict:
         """Read file contents."""
         if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+            raise PermissionDeniedError(cls._DENIED)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'File not found'}
+            raise NotFoundError('File not found')
 
         if os.path.isdir(path):
-            return {'success': False, 'error': 'Cannot read directory'}
+            raise ValidationError('Cannot read directory')
 
         try:
             size = os.path.getsize(path)
             if size > cls.MAX_EDIT_SIZE:
-                return {
-                    'success': False,
-                    'error': f'File too large to edit ({cls._format_size(size)}). Maximum is {cls._format_size(cls.MAX_EDIT_SIZE)}'
-                }
+                raise ValidationError(
+                    f'File too large to edit ({cls._format_size(size)}). '
+                    f'Maximum is {cls._format_size(cls.MAX_EDIT_SIZE)}')
 
             # Try to read as text
             try:
                 with open(path, 'r', encoding='utf-8') as f:
                     content = f.read()
                 return {
-                    'success': True,
                     'path': path,
                     'content': content,
                     'encoding': 'utf-8',
                     'size': size,
                     'is_binary': False
                 }
-            except UnicodeDecodeError:
-                # File is binary
-                return {
-                    'success': False,
-                    'error': 'Binary file cannot be edited',
-                    'is_binary': True
-                }
+            except UnicodeDecodeError as e:
+                raise ValidationError('Binary file cannot be edited',
+                                      details={'is_binary': True}) from e
 
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def write_file(cls, path: str, content: str, create_backup: bool = True) -> Dict:
         """Write content to file."""
-        if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(path)
 
         try:
             # Create backup if file exists
@@ -220,23 +324,21 @@ class FileService:
                 f.write(content)
 
             return {
-                'success': True,
                 'path': path,
                 'size': len(content.encode('utf-8'))
             }
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def create_file(cls, path: str, content: str = '') -> Dict:
         """Create a new file."""
-        if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(path)
 
         if os.path.exists(path):
-            return {'success': False, 'error': 'File already exists'}
+            raise ConflictError('File already exists')
 
         try:
             # Ensure parent directory exists
@@ -247,146 +349,163 @@ class FileService:
             with open(path, 'w', encoding='utf-8') as f:
                 f.write(content)
 
-            return {'success': True, 'path': path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'path': path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def create_directory(cls, path: str) -> Dict:
         """Create a new directory."""
-        if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(path)
 
         if os.path.exists(path):
-            return {'success': False, 'error': 'Directory already exists'}
+            raise ConflictError('Directory already exists')
 
         try:
             os.makedirs(path)
-            return {'success': True, 'path': path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'path': path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def delete(cls, path: str) -> Dict:
         """Delete a file or directory."""
-        if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(path)
+        cls._require_no_protected_inside(path)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'Path not found'}
+            raise NotFoundError('Path not found')
 
         try:
             if os.path.isdir(path):
                 shutil.rmtree(path)
             else:
                 os.remove(path)
-            return {'success': True, 'path': path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'path': path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def rename(cls, old_path: str, new_name: str) -> Dict:
         """Rename a file or directory."""
-        if not cls.is_path_allowed(old_path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(old_path)
+        cls._require_no_protected_inside(old_path)
 
         if not os.path.exists(old_path):
-            return {'success': False, 'error': 'Path not found'}
+            raise NotFoundError('Path not found')
+
+        # Validate new_name has no path separators
+        if '/' in new_name or '\\' in new_name or '..' in new_name:
+            raise ValidationError('Invalid filename: path separators not allowed')
 
         new_path = os.path.join(os.path.dirname(old_path), new_name)
 
-        if not cls.is_path_allowed(new_path):
-            return {'success': False, 'error': 'Access denied: target path not allowed'}
+        # Re-validate the constructed path
+        if not cls.is_path_writable(new_path):
+            raise PermissionDeniedError('Access denied: target path not allowed')
 
         if os.path.exists(new_path):
-            return {'success': False, 'error': 'Target already exists'}
+            raise ConflictError('Target already exists')
 
         try:
             os.rename(old_path, new_path)
-            return {'success': True, 'old_path': old_path, 'new_path': new_path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'old_path': old_path, 'new_path': new_path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def copy(cls, src_path: str, dest_path: str) -> Dict:
         """Copy a file or directory."""
-        if not cls.is_path_allowed(src_path) or not cls.is_path_allowed(dest_path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        # The source is only read, so copying *out* of a read-only root (e.g.
+        # taking a vhost off /etc/nginx to keep) is allowed; the destination
+        # is written, so it gets the full check.
+        if not cls.is_path_allowed(src_path):
+            raise PermissionDeniedError(cls._DENIED)
+        cls._require_no_protected_inside(src_path)
+        cls._require_writable(dest_path)
 
         if not os.path.exists(src_path):
-            return {'success': False, 'error': 'Source not found'}
+            raise NotFoundError('Source not found')
 
         if os.path.exists(dest_path):
-            return {'success': False, 'error': 'Destination already exists'}
+            raise ConflictError('Destination already exists')
 
         try:
             if os.path.isdir(src_path):
-                shutil.copytree(src_path, dest_path)
+                # Links stay links: following one would copy whatever it
+                # points at, protected roots included.
+                shutil.copytree(src_path, dest_path, symlinks=True)
             else:
                 shutil.copy2(src_path, dest_path)
-            return {'success': True, 'src': src_path, 'dest': dest_path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'src': src_path, 'dest': dest_path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def move(cls, src_path: str, dest_path: str) -> Dict:
         """Move a file or directory."""
-        if not cls.is_path_allowed(src_path) or not cls.is_path_allowed(dest_path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        # A move removes the source, so unlike copy both ends must be writable.
+        for candidate in (src_path, dest_path):
+            cls._require_writable(candidate)
+        cls._require_no_protected_inside(src_path)
 
         if not os.path.exists(src_path):
-            return {'success': False, 'error': 'Source not found'}
+            raise NotFoundError('Source not found')
 
         if os.path.exists(dest_path):
-            return {'success': False, 'error': 'Destination already exists'}
+            raise ConflictError('Destination already exists')
 
         try:
             shutil.move(src_path, dest_path)
-            return {'success': True, 'src': src_path, 'dest': dest_path}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'src': src_path, 'dest': dest_path}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def change_permissions(cls, path: str, mode: str) -> Dict:
         """Change file/directory permissions."""
-        if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+        cls._require_writable(path)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'Path not found'}
+            raise NotFoundError('Path not found')
+
+        # Convert octal string to int (parsed outside the chmod try so a
+        # ValidationError below is never re-caught as a generic ValueError).
+        try:
+            mode_int = int(mode, 8)
+        except ValueError as e:
+            raise ValidationError('Invalid permission mode') from e
+        if mode_int < 0o000 or mode_int > 0o777:
+            raise ValidationError('Invalid permission mode. Must be between 000 and 777.')
 
         try:
-            # Convert octal string to int
-            mode_int = int(mode, 8)
             os.chmod(path, mode_int)
-            return {'success': True, 'path': path, 'mode': mode}
-        except ValueError:
-            return {'success': False, 'error': 'Invalid permission mode'}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'path': path, 'mode': mode}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def search(cls, directory: str, pattern: str, max_results: int = 100) -> Dict:
         """Search for files matching pattern."""
         if not cls.is_path_allowed(directory):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+            raise PermissionDeniedError(cls._DENIED)
 
         if not os.path.isdir(directory):
-            return {'success': False, 'error': 'Directory not found'}
+            raise NotFoundError('Directory not found')
 
         try:
             results = []
@@ -405,16 +524,15 @@ class FileService:
                                 results.append(info)
                                 if len(results) >= max_results:
                                     return {
-                                        'success': True,
                                         'results': results,
                                         'truncated': True
                                     }
 
-            return {'success': True, 'results': results, 'truncated': False}
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+            return {'results': results, 'truncated': False}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def get_disk_usage(cls, path: str) -> Dict:
@@ -422,11 +540,10 @@ class FileService:
         try:
             # Validate path exists
             if not os.path.exists(path):
-                return {'success': False, 'error': 'Path not found'}
+                raise NotFoundError('Path not found')
 
             usage = shutil.disk_usage(path)
             return {
-                'success': True,
                 'path': path,
                 'total': usage.total,
                 'used': usage.used,
@@ -436,10 +553,10 @@ class FileService:
                 'used_human': cls._format_size(usage.used),
                 'free_human': cls._format_size(usage.free)
             }
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
-        except (OSError, Exception) as e:
-            return {'success': False, 'error': str(e)}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
+        except OSError as e:
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def _is_editable(cls, path: str) -> bool:
@@ -477,20 +594,39 @@ class FileService:
     @staticmethod
     def _format_size(size: int) -> str:
         """Format size in human-readable format."""
-        for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
-            if size < 1024:
-                return f"{size:.1f} {unit}"
-            size /= 1024
-        return f"{size:.1f} PB"
+        return format_bytes(size, suffix_sep=' ')
+
+    # Virtual/pseudo filesystem types to hide from disk usage
+    _VIRTUAL_FSTYPES = {
+        'squashfs', 'tmpfs', 'devtmpfs', 'devfs', 'overlay', 'aufs',
+        'proc', 'sysfs', 'cgroup', 'cgroup2', 'debugfs', 'tracefs',
+        'securityfs', 'pstore', 'efivarfs', 'bpf', 'fusectl',
+        'configfs', 'hugetlbfs', 'mqueue', 'ramfs', 'nsfs',
+    }
+
+    # Mount-point prefixes that are always noise
+    _SKIP_MOUNT_PREFIXES = ('/snap/', '/var/lib/docker/', '/run/')
 
     @classmethod
     def get_all_disk_mounts(cls) -> Dict:
-        """Get disk usage for all mount points."""
+        """Get disk usage for all physical mount points, deduplicated by device."""
         try:
             partitions = psutil.disk_partitions(all=False)
             mounts = []
+            seen_devices = set()
 
             for partition in partitions:
+                # Skip virtual/pseudo filesystems
+                if partition.fstype in cls._VIRTUAL_FSTYPES:
+                    continue
+                # Skip noisy mount prefixes (snaps, docker layers, etc.)
+                if any(partition.mountpoint.startswith(p) for p in cls._SKIP_MOUNT_PREFIXES):
+                    continue
+                # Deduplicate: keep only the shortest mount path per device
+                if partition.device in seen_devices:
+                    continue
+                seen_devices.add(partition.device)
+
                 try:
                     usage = psutil.disk_usage(partition.mountpoint)
                     mounts.append({
@@ -509,21 +645,21 @@ class FileService:
                     # Skip mounts we can't access
                     continue
 
-            return {'success': True, 'mounts': mounts}
-        except Exception as e:
-            return {'success': False, 'error': str(e)}
+            return {'mounts': mounts}
+        except (PermissionError, OSError) as e:
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def analyze_directory_sizes(cls, path: str, depth: int = 1, limit: int = 20) -> Dict:
         """Analyze directory to get sizes of subdirectories and large files."""
         if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+            raise PermissionDeniedError(cls._DENIED)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'Path not found'}
+            raise NotFoundError('Path not found')
 
         if not os.path.isdir(path):
-            return {'success': False, 'error': 'Path is not a directory'}
+            raise ValidationError('Path is not a directory')
 
         try:
             entries = []
@@ -568,17 +704,16 @@ class FileService:
             files = [e for e in entries if not e['is_dir']][:limit]
 
             return {
-                'success': True,
                 'path': path,
                 'total_size': total_size,
                 'total_size_human': cls._format_size(total_size),
                 'directories': directories,
                 'largest_files': files
             }
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def _get_dir_size_recursive(cls, path: str, max_depth: int = 2, current_depth: int = 0) -> int:
@@ -607,13 +742,13 @@ class FileService:
     def get_file_type_breakdown(cls, path: str, max_depth: int = 3) -> Dict:
         """Get breakdown of file sizes by type category."""
         if not cls.is_path_allowed(path):
-            return {'success': False, 'error': 'Access denied: path not in allowed directories'}
+            raise PermissionDeniedError(cls._DENIED)
 
         if not os.path.exists(path):
-            return {'success': False, 'error': 'Path not found'}
+            raise NotFoundError('Path not found')
 
         if not os.path.isdir(path):
-            return {'success': False, 'error': 'Path is not a directory'}
+            raise ValidationError('Path is not a directory')
 
         # File type categories with extensions
         categories = {
@@ -690,16 +825,15 @@ class FileService:
             breakdown.sort(key=lambda x: x['size'], reverse=True)
 
             return {
-                'success': True,
                 'path': path,
                 'total_size': total_size,
                 'total_size_human': cls._format_size(total_size),
                 'breakdown': breakdown
             }
-        except PermissionError:
-            return {'success': False, 'error': 'Permission denied'}
+        except PermissionError as e:
+            raise PermissionDeniedError('Permission denied') from e
         except OSError as e:
-            return {'success': False, 'error': str(e)}
+            raise ValidationError(str(e), code='filesystem_error') from e
 
     @classmethod
     def _categorize_files_recursive(cls, path: str, categories: Dict, max_depth: int, current_depth: int) -> None:

@@ -14,6 +14,13 @@ DEPLOYMENTS_DIR = os.path.join(SERVERKIT_DIR, 'deployments')
 TEMPLATES_DIR = os.path.join(SERVERKIT_CONFIG_DIR, 'templates')
 BUILD_LOG_DIR = os.path.join(SERVERKIT_LOG_DIR, 'builds')
 BUILD_CACHE_DIR = os.path.join(SERVERKIT_CACHE_DIR, 'builds')
+WP_PLUGIN_CACHE_DIR = os.path.join(SERVERKIT_CACHE_DIR, 'wp-plugins')
 DB_BACKUP_DIR = os.path.join(SERVERKIT_BACKUP_DIR, 'databases')
 WP_BACKUP_DIR = os.path.join(SERVERKIT_BACKUP_DIR, 'wordpress')
 SNAPSHOT_DIR = os.path.join(SERVERKIT_BACKUP_DIR, 'snapshots')
+
+# Email / Mail server paths
+VMAIL_DIR = os.environ.get('VMAIL_DIR', '/var/vmail')
+VMAIL_UID = 5000
+VMAIL_GID = 5000
+EMAIL_CONFIG_DIR = os.path.join(SERVERKIT_CONFIG_DIR, 'email')

@@ -1,8 +1,9 @@
 from datetime import datetime
 from app import db
+from app.models.json_column_mixin import JsonColumnMixin
 
 
-class SystemSettings(db.Model):
+class SystemSettings(JsonColumnMixin, db.Model):
     """Key-value store for system-wide settings."""
     __tablename__ = 'system_settings'
 
@@ -12,7 +13,7 @@ class SystemSettings(db.Model):
     value_type = db.Column(db.String(20), default='string')  # string, boolean, integer, json
     description = db.Column(db.String(500), nullable=True)
     updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
-    updated_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True)
+    updated_by = db.Column(db.Integer, db.ForeignKey('users.id'), nullable=True, index=True)
 
     # Relationship to user who last updated
     updated_by_user = db.relationship('User', foreign_keys=[updated_by])
@@ -26,8 +27,8 @@ class SystemSettings(db.Model):
         if self.value_type == 'integer':
             return int(self.value)
         if self.value_type == 'json':
-            import json
-            return json.loads(self.value)
+            # Corrupt JSON degrades to None instead of raising.
+            return self._json_read('value', None)
         return self.value
 
     def set_typed_value(self, value):

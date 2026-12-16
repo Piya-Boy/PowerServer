@@ -1,0 +1,146 @@
+.empty-state {
+    background: $bg-card;
+    border-radius: $radius-card;
+    border: 1px solid $border-subtle;
+    color: $text-secondary;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: $spacing-xl * 2;
+    text-align: center;
+    min-height: 200px;
+
+    > svg,
+    &__icon svg {
+        color: $text-tertiary;
+        margin-bottom: $space-4;
+    }
+
+    h3 {
+        font-size: $text-md;
+        font-weight: $font-weight-semibold;
+        margin: 0 0 $space-2;
+    }
+
+    p {
+        color: $text-secondary;
+    }
+
+    // When nested inside a card, drop the card-in-card double background.
+    .card &,
+    .settings-card &,
+    .card-body & {
+        background: transparent;
+        border: none;
+        border-radius: 0;
+        padding: $space-10 $space-5;
+    }
+
+    &__icon {
+        color: $text-tertiary;
+        margin-bottom: $space-4;
+        opacity: 0.5;
+    }
+
+    &__title {
+        font-size: $text-lg;
+        font-weight: $font-weight-semibold;
+        color: $text-secondary;
+        margin: 0 0 $space-2;
+    }
+
+    &__description {
+        font-size: $text-sm;
+        color: $text-tertiary;
+        max-width: 400px;
+        margin: 0;
+    }
+
+    // Single gap above the action area (after description, or title if none)
+    &__action {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: $space-2;
+        margin-top: $space-4;
+    }
+
+    // Stacked primary action + a subtle secondary cross-link (e.g. "Import them")
+    &__actions {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: $space-2;
+        margin-top: $space-4;
+    }
+
+    &__link {
+        background: none;
+        border: none;
+        padding: 0;
+        cursor: pointer;
+        font-size: $text-xs;
+        color: $text-tertiary;
+        text-decoration: underline;
+        text-underline-offset: 2px;
+
+        &:hover {
+            color: $primary-color;
+        }
+    }
+
+    // Large variant — for full-page "not installed" / "unavailable" states
+    &--lg {
+        padding: $space-16 $space-8;
+        min-height: 400px;
+
+        .empty-state__icon {
+            opacity: 0.4;
+            margin-bottom: $space-5;
+        }
+
+        .empty-state__title {
+            font-size: $text-xl;
+        }
+
+        .empty-state__description {
+            font-size: $text-base;
+            max-width: 480px;
+        }
+
+        .empty-state__action,
+        .empty-state__actions {
+            margin-top: $space-6;
+        }
+
+        @include respond-to($breakpoint-md) {
+            min-height: 0;
+        }
+    }
+
+    // Spinner inside empty state (loading variant)
+    .spinner {
+        margin-bottom: $spacing-md;
+    }
+}
+
+// Effective global overrides (moved verbatim from pages/_email.scss, where a
+// legacy unscoped `.empty-state` block used to win the cascade app-wide).
+// The page-partial copies this used to fight are gone: _security.scss's copy
+// was deleted (security tabs now use the <EmptyState> component) and
+// _servers.scss's copy is scoped under `.servers-page`. The `html` prefix
+// stays as defense-in-depth so no future unscoped copy can re-widen the
+// padding or restore `<p>` bottom margins app-wide.
+html .empty-state {
+    padding: $space-8;
+    color: $text-secondary;
+
+    p {
+        margin: 0;
+    }
+
+    @include respond-to($breakpoint-md) {
+        padding: $space-6 $space-4;
+    }
+}

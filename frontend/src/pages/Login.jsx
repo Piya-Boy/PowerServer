@@ -1,14 +1,27 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { useNavigate, Link } from 'react-router-dom';
-import { useAuth } from '../contexts/AuthContext';
+import { useState, useRef, useEffect, useCallback } from 'react';
+import { useNavigate, Link, useLocation } from 'react-router-dom';
+import { Trans, useTranslation } from 'react-i18next';
+import { useAuth } from '../contexts/useAuth.js';
 import api from '../services/api';
-import ServerKitLogo from '../assets/ServerKitLogo.svg';
+import SSOProviderIcon from '../components/SSOProviderIcon';
+import ServerKitLogo from '../components/ServerKitLogo';
+import AuthLayout from './auth/AuthLayout';
+import { consumeRedirect } from '../utils/redirectAfterLogin';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
 
 const Login = () => {
+    const { t } = useTranslation();
     const [email, setEmail] = useState('');
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [loading, setLoading] = useState(false);
+
+    // One-time login link + demo mode state
+    const [redeemingLink, setRedeemingLink] = useState(false);
+    const [demoInfo, setDemoInfo] = useState(null);
+    const linkAttempted = useRef(false);
 
     // 2FA state
     const [requires2FA, setRequires2FA] = useState(false);
@@ -16,12 +29,80 @@ const Login = () => {
     const [totpCode, setTotpCode] = useState(['', '', '', '', '', '']);
     const [useBackupCode, setUseBackupCode] = useState(false);
     const [backupCode, setBackupCode] = useState('');
+    const twoFactorInFlight = useRef(false);
+    const submittedTotp = useRef(null);
 
-    const { login, setUser, setTokens, registrationEnabled } = useAuth();
+    const {  setUser, registrationEnabled, ssoProviders, passwordLoginEnabled, publicTitle } = useAuth();
     const navigate = useNavigate();
+    const location = useLocation();
+    const [ssoLoading, setSsoLoading] = useState(null);
 
     // Refs for TOTP input fields
     const inputRefs = useRef([]);
+
+    // Handle incoming 2FA state from SSO callback
+    useEffect(() => {
+        if (location.state?.requires2FA) {
+            setRequires2FA(true);
+            setTempToken(location.state.tempToken);
+        }
+    }, [location.state]);
+
+    // One-time login link redemption (?link=<token>). Single-use, so guard
+    // against double-invocation (React StrictMode re-runs effects).
+    useEffect(() => {
+        const token = new URLSearchParams(location.search).get('link');
+        if (!token || linkAttempted.current) return;
+        linkAttempted.current = true;
+
+        setRedeemingLink(true);
+        api.redeemLoginLink(token)
+            .then((response) => {
+                if (response.requires_2fa) {
+                    setRequires2FA(true);
+                    setTempToken(response.temp_token);
+                    setRedeemingLink(false);
+                    navigate('/login', { replace: true });
+                    return;
+                }
+                setUser(response.user);
+                navigate(consumeRedirect(), { replace: true });
+            })
+            .catch((err) => {
+                setError(err.message || t('auth.linkExpired', 'This sign-in link is invalid or has expired. Request a new one.'));
+                setRedeemingLink(false);
+                navigate('/login', { replace: true });
+            });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [location.search]);
+
+    // Demo mode: surface read-only credentials when the panel runs as a demo.
+    useEffect(() => {
+        api.getDemoInfo()
+            .then((info) => {
+                if (info?.enabled) setDemoInfo(info);
+            })
+            .catch(() => { /* demo info is a nicety — never block login */ });
+    }, []);
+
+    function fillDemoCredentials() {
+        if (!demoInfo) return;
+        setEmail(demoInfo.username);
+        setPassword(demoInfo.password);
+    }
+
+    async function handleSSOLogin(provider) {
+        setSsoLoading(provider);
+        setError('');
+        try {
+            const redirectUri = `${window.location.origin}/login/callback/${provider}`;
+            const { auth_url } = await api.startSSOAuth(provider, redirectUri);
+            window.location.href = auth_url;
+        } catch (err) {
+            setError(err.message || `Failed to start ${provider} login`);
+            setSsoLoading(null);
+        }
+    }
 
     async function handleSubmit(e) {
         e.preventDefault();
@@ -41,7 +122,7 @@ const Login = () => {
 
             // No 2FA - complete login
             setUser(response.user);
-            navigate('/');
+            navigate(consumeRedirect());
         } catch (err) {
             setError(err.message || 'Failed to login');
         } finally {
@@ -49,8 +130,10 @@ const Login = () => {
         }
     }
 
-    async function handle2FASubmit(e) {
+    const handle2FASubmit = useCallback(async (e) => {
         e.preventDefault();
+        if (twoFactorInFlight.current) return;
+        twoFactorInFlight.current = true;
         setError('');
         setLoading(true);
 
@@ -69,18 +152,19 @@ const Login = () => {
                 console.warn(response.warning);
             }
 
-            navigate('/');
+            navigate(consumeRedirect());
         } catch (err) {
-            setError(err.message || 'Invalid verification code');
+            setError(err.message || t('auth.codeMismatch', "That code didn't match. Enter the current 6-digit code from your authenticator app."));
             // Clear the code inputs on error
             if (!useBackupCode) {
                 setTotpCode(['', '', '', '', '', '']);
                 inputRefs.current[0]?.focus();
             }
         } finally {
+            twoFactorInFlight.current = false;
             setLoading(false);
         }
-    }
+    }, [useBackupCode, backupCode, totpCode, tempToken, setUser, navigate, t]);
 
     function handleTotpChange(index, value) {
         // Only allow digits
@@ -135,25 +219,31 @@ const Login = () => {
 
     // Auto-submit when all 6 digits are entered
     useEffect(() => {
-        if (!useBackupCode && totpCode.every(c => c) && !loading) {
-            handle2FASubmit({ preventDefault: () => {} });
+        if (!requires2FA || useBackupCode || !totpCode.every(c => c)) {
+            submittedTotp.current = null;
+            return;
         }
-    }, [totpCode, useBackupCode]);
+        if (loading || !tempToken) return;
+        // Loading and auth-context updates must not resubmit a completed code.
+        // Editing/clearing the digits re-arms the next attempt after a failure.
+        const attempt = `${tempToken}:${totpCode.join('')}`;
+        if (submittedTotp.current === attempt) return;
+        submittedTotp.current = attempt;
+        handle2FASubmit({ preventDefault: () => {} });
+    }, [totpCode, useBackupCode, requires2FA, tempToken, loading, handle2FASubmit]);
 
     // Render 2FA verification form
     if (requires2FA) {
         return (
-            <div className="auth-container">
-                <div className="auth-card">
+            <AuthLayout>
                     <div className="auth-header">
                         <div className="brand-logo">
-                            <svg viewBox="0 0 24 24" width="32" height="32" stroke="currentColor" fill="none" strokeWidth="2">
-                                <rect x="3" y="11" width="18" height="11" rx="2" ry="2"/>
-                                <path d="M7 11V7a5 5 0 0 1 10 0v4"/>
-                            </svg>
+                            <ServerKitLogo width={40} height={40} />
                         </div>
-                        <h1>Two-Factor Authentication</h1>
-                        <p>{useBackupCode ? 'Enter a backup code' : 'Enter the 6-digit code from your authenticator app'}</p>
+                        <h1>{t('auth.twoFactor.title', 'Two-factor authentication')}</h1>
+                        <p>{useBackupCode
+                            ? t('auth.twoFactor.backupHint', 'Enter a backup code.')
+                            : t('auth.twoFactor.codeHint', 'Enter the 6-digit code from your authenticator app.')}</p>
                     </div>
 
                     {error && <div className="error-message">{error}</div>}
@@ -179,8 +269,8 @@ const Login = () => {
                             </div>
                         ) : (
                             <div className="form-group">
-                                <label htmlFor="backupCode">Backup Code</label>
-                                <input
+                                <Label htmlFor="backupCode">{t('auth.twoFactor.backupCode', 'Backup code')}</Label>
+                                <Input
                                     type="text"
                                     id="backupCode"
                                     value={backupCode}
@@ -191,84 +281,136 @@ const Login = () => {
                             </div>
                         )}
 
-                        <button type="submit" className="btn btn-primary btn-full" disabled={loading}>
-                            {loading ? 'Verifying...' : 'Verify'}
-                        </button>
+                        <Button type="submit" className="btn-full" disabled={loading}>
+                            {loading ? t('auth.twoFactor.verifying', 'Verifying…') : t('auth.twoFactor.verify', 'Verify')}
+                        </Button>
                     </form>
 
                     <div className="auth-footer-links">
-                        <button
+                        <Button
                             type="button"
-                            className="link-button"
+                            variant="link"
                             onClick={() => setUseBackupCode(!useBackupCode)}
                         >
-                            {useBackupCode ? 'Use authenticator app instead' : 'Use a backup code instead'}
-                        </button>
-                        <button
+                            {useBackupCode ? t('auth.twoFactor.useAuthenticatorInstead', 'Use authenticator app instead') : t('auth.twoFactor.useBackupCodeInstead', 'Use a backup code instead')}
+                        </Button>
+                        <Button
                             type="button"
-                            className="link-button"
+                            variant="link"
                             onClick={handleBack}
                         >
-                            Back to login
-                        </button>
+                            {t('auth.backToLogin', 'Back to sign in')}
+                        </Button>
                     </div>
-                </div>
-            </div>
+            </AuthLayout>
+        );
+    }
+
+    // A one-time login link is being redeemed — show a minimal waiting card
+    if (redeemingLink) {
+        return (
+            <AuthLayout>
+                    <div className="auth-header">
+                        <div className="brand-logo">
+                            <ServerKitLogo width={40} height={40} />
+                        </div>
+                        <h1>{publicTitle}</h1>
+                        <p>{t('auth.signingYouIn', 'Signing you in…')}</p>
+                    </div>
+            </AuthLayout>
         );
     }
 
     // Render normal login form
     return (
-        <div className="auth-container">
-            <div className="auth-card">
+        <AuthLayout>
                 <div className="auth-header">
                     <div className="brand-logo">
-                        <img src={ServerKitLogo} alt="ServerKit" width="40" height="40" />
+                        <ServerKitLogo width={40} height={40} />
                     </div>
-                    <h1>ServerKit</h1>
-                    <p>Sign in to your account</p>
+                    <h1>{publicTitle}</h1>
+                    <p>{t('auth.signInSubtitle', 'Sign in to your account')}</p>
                 </div>
 
                 {error && <div className="error-message">{error}</div>}
 
-                <form onSubmit={handleSubmit}>
-                    <div className="form-group">
-                        <label htmlFor="email">Username or Email</label>
-                        <input
-                            type="text"
-                            id="email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            placeholder="admin or you@example.com"
-                            required
-                            autoComplete="username"
-                        />
+                {demoInfo && (
+                    <div className="demo-hint">
+                        <div className="demo-hint__title">{t('auth.demoMode', 'Demo mode: sign in read-only')}</div>
+                        <div className="demo-hint__creds">
+                            <code>{demoInfo.username}</code> / <code>{demoInfo.password}</code>
+                        </div>
+                        <Button type="button" variant="link" className="demo-hint__fill" onClick={fillDemoCredentials}>
+                            {t('auth.useDemoCredentials', 'Use demo credentials')}
+                        </Button>
                     </div>
+                )}
 
-                    <div className="form-group">
-                        <label htmlFor="password">Password</label>
-                        <input
-                            type="password"
-                            id="password"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            placeholder="Enter your password"
-                            required
-                        />
+                {ssoProviders && ssoProviders.length > 0 && (
+                    <div className="sso-providers">
+                        {ssoProviders.map(p => (
+                            <Button variant="unstyled" type="button"
+                                key={p.id}
+                                className={`btn-sso btn-sso--${p.id}`}
+                                onClick={() => handleSSOLogin(p.id)}
+                                disabled={ssoLoading !== null}
+                            >
+                                <SSOProviderIcon provider={p.id} />
+                                {ssoLoading === p.id ? t('auth.redirecting', 'Redirecting…') : t('auth.continueWithProvider', 'Continue with {{name}}', { name: p.name })}
+                            </Button>
+                        ))}
                     </div>
+                )}
 
-                    <button type="submit" className="btn btn-primary btn-full" disabled={loading}>
-                        {loading ? 'Signing in...' : 'Sign In'}
-                    </button>
-                </form>
+                {ssoProviders && ssoProviders.length > 0 && passwordLoginEnabled && (
+                    <div className="sso-divider">
+                        <span>or</span>
+                    </div>
+                )}
 
-                {registrationEnabled && (
+                {passwordLoginEnabled && (
+                    <form onSubmit={handleSubmit}>
+                        <div className="form-group">
+                            <Label htmlFor="email">{t('auth.usernameOrEmail', 'Username or email')}</Label>
+                            <Input
+                                type="text"
+                                id="email"
+                                value={email}
+                                onChange={(e) => setEmail(e.target.value)}
+                                placeholder={t('auth.usernamePlaceholder', 'admin or you@example.com')}
+                                required
+                                autoComplete="username"
+                            />
+                        </div>
+
+                        <div className="form-group">
+                            <Label htmlFor="password">{t('auth.password', 'Password')}</Label>
+                            <Input
+                                type="password"
+                                id="password"
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                placeholder={t('auth.passwordPlaceholder', 'Enter your password')}
+                                required
+                            />
+                        </div>
+
+                        <Button type="submit" className="btn-full" disabled={loading}>
+                            {loading ? t('auth.signingIn', 'Signing in…') : t('auth.signIn', 'Sign in')}
+                        </Button>
+                    </form>
+                )}
+
+                {registrationEnabled && passwordLoginEnabled && (
                     <p className="auth-footer">
-                        Don't have an account? <Link to="/register">Create one</Link>
+                        <Trans
+                            i18nKey="auth.noAccount"
+                            defaults="Don't have an account? <0>Create one</0>"
+                            components={[<Link key="register" to="/register" />]}
+                        />
                     </p>
                 )}
-            </div>
-        </div>
+        </AuthLayout>
     );
 };
 

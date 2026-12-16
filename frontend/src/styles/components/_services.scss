@@ -1,0 +1,62 @@
+// ============================================
+// SERVICES STATUS COMPONENTS
+// ============================================
+
+.services-grid {
+    flex-wrap: wrap;
+    margin-bottom: $space-6;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
+    gap: $space-4;
+}
+
+.service-item {
+    @include flex-start();
+    gap: $space-2;
+    padding: $space-2 $space-4;
+    background: $bg-card;
+    border: 1px solid $border-subtle;
+    border-radius: $radius-card;
+    font-size: $text-sm;
+}
+
+.service-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: $radius-full;
+
+    &.running {
+        background: $success;
+        box-shadow: none;
+    }
+
+    &.stopped {
+        background: $text-tertiary;
+    }
+}
+
+.service-name {
+    font-weight: $font-weight-medium;
+    color: $text-primary;
+}
+
+.service-status {
+    color: $text-tertiary;
+    font-size: $text-xs;
+}
+
+// Live indicator (pulsing dot)
+.live-indicator {
+    color: $success;
+    font-size: $text-xs;
+    font-weight: $font-weight-medium;
+
+    &::before {
+        content: '';
+        display: inline-block;
+        @include status-dot($success);
+        margin-right: $space-1;
+        animation: pulse 2s infinite;
+    }
+}
+

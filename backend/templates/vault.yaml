@@ -1,6 +1,7 @@
 id: vault
 name: HashiCorp Vault
-version: "1.15"
+version: "2.2"
+revision: 2
 description: Secrets management and data protection platform for securing sensitive data
 icon: https://serverkit.ai/imgs/template-icons/vault.svg
 website: https://www.vaultproject.io
@@ -40,10 +41,14 @@ volumes:
     path: /vault/logs
     description: Vault logs
 
+requirements:
+  memory: 512MB
+  storage: 2GB
+
 compose:
   services:
     vault:
-      image: hashicorp/vault:${VERSION:-1.15}
+      image: hashicorp/vault:${VERSION:-2.2}
       container_name: ${APP_NAME}
       restart: unless-stopped
       cap_add:

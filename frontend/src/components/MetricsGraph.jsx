@@ -1,19 +1,42 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import { useCallback, useState, useEffect, useMemo  } from 'react';
 import {
     XAxis, YAxis, CartesianGrid,
     Tooltip, ResponsiveContainer, Area, AreaChart
 } from 'recharts';
 import { Cpu, MemoryStick, HardDrive, TrendingUp } from 'lucide-react';
 import api from '../services/api';
+import { useTranslation } from 'react-i18next';
+import EmptyState from './EmptyState';
+import { Button as SharedButton } from '@/components/ui/button';
+import { formatDate, formatTime } from '@/utils/intl';
 
-// Chart colors - matching new_dashboard_3 style
+// Chart series colors — redesign "infra console" palette (see
+// docs/REDESIGN_MAP.md). Kept as hex (not CSS var()) on purpose: var() does not
+// reliably resolve inside SVG presentation attributes, so hardcoding keeps the
+// series from rendering blank. Grid/axis/ticks ARE themed via CSS overrides in
+// _metrics-graph.scss.
 const CHART_COLORS = {
-    cpu: '#6366f1',      // Purple/Indigo
-    memory: '#10b981',   // Green (RAM)
-    disk: '#f59e0b'      // Amber/Orange (Disk)
+    cpu: '#8b93ff',      // accent-bright (periwinkle)
+    memory: '#3ddc97',   // green (RAM)
+    disk: '#f5b945'      // amber (Disk)
 };
 
-const MetricsGraph = ({ compact = false, timezone }) => {
+// Intl only accepts IANA zone names (e.g. "America/New_York"). A server on
+// Windows can report a display name like "Eastern Daylight Time", which makes
+// toLocale*String throw a RangeError and crash the chart. Validate once and
+// fall back to the browser's local zone rather than blowing up the render.
+function safeTimeZone(tz) {
+    if (!tz) return undefined;
+    try {
+        new Intl.DateTimeFormat([], { timeZone: tz });
+        return tz;
+    } catch {
+        return undefined;
+    }
+}
+
+const MetricsGraph = ({ compact = false, timezone, serverId }) => {
+    const { t } = useTranslation();
     const [data, setData] = useState(null);
     const [period, setPeriod] = useState('1h');
     const [loading, setLoading] = useState(true);
@@ -33,14 +56,12 @@ const MetricsGraph = ({ compact = false, timezone }) => {
         }));
     };
 
-    useEffect(() => {
-        loadHistory();
-    }, [period]);
-
-    async function loadHistory() {
+    const loadHistory = useCallback(async () => {
         try {
             setLoading(true);
-            const response = await api.getMetricsHistory(period);
+            const response = serverId
+                ? await api.getServerMetricsHistory(serverId, period)
+                : await api.getMetricsHistory(period);
             setData(response);
             setError(null);
         } catch (err) {
@@ -48,26 +69,33 @@ const MetricsGraph = ({ compact = false, timezone }) => {
         } finally {
             setLoading(false);
         }
-    }
+    }, [period, serverId]);
 
-    function formatTimestamp(isoString) {
-        const date = new Date(isoString);
-        const tz = timezone || undefined;
-        if (period === '1h' || period === '6h' || period === '24h') {
-            return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', timeZone: tz });
-        } else if (period === '7d') {
-            return date.toLocaleDateString([], { weekday: 'short', hour: '2-digit', timeZone: tz });
-        } else {
-            return date.toLocaleDateString([], { month: 'short', day: 'numeric', timeZone: tz });
+    useEffect(() => {
+        loadHistory();
+    }, [loadHistory]);
+
+
+    const chartData = useMemo(() => {
+        function formatTimestamp(isoString) {
+            const date = new Date(isoString);
+            const tz = safeTimeZone(timezone);
+            if (period === '1h' || period === '6h' || period === '24h') {
+                return formatTime(date, { parts: { hour: '2-digit', minute: '2-digit', timeZone: tz } });
+            } else if (period === '7d') {
+                return formatDate(date, { parts: { weekday: 'short', hour: '2-digit', timeZone: tz } });
+            } else {
+                return formatDate(date, { parts: { month: 'short', day: 'numeric', timeZone: tz } });
+            }
         }
-    }
 
-    const chartData = data?.data?.map(point => ({
-        time: formatTimestamp(point.timestamp),
-        cpu: point.cpu.percent,
-        memory: point.memory.percent,
-        disk: point.disk.percent
-    })) || [];
+        return data?.data?.map(point => ({
+            time: formatTimestamp(point.timestamp),
+            cpu: point.cpu?.percent ?? point.cpu_percent ?? 0,
+            memory: point.memory?.percent ?? point.memory_percent ?? 0,
+            disk: point.disk?.percent ?? point.disk_percent ?? 0
+        })) || [];
+    }, [data, timezone, period]);
 
     // Auto-zoom: compute Y-axis ceiling from visible metrics
     const yDomain = useMemo(() => {
@@ -97,8 +125,8 @@ const MetricsGraph = ({ compact = false, timezone }) => {
 
     if (loading && !data) {
         return (
-            <div className="metrics-graph-card loading">
-                <div className="loading-spinner" />
+            <div className="metrics-graph-card">
+                <EmptyState loading loadingVariant="chart" title={t('app.metricsGraph.loadingMetricsHistory', 'Loading metrics history…')} />
             </div>
         );
     }
@@ -106,7 +134,7 @@ const MetricsGraph = ({ compact = false, timezone }) => {
     if (error) {
         return (
             <div className="metrics-graph-card error">
-                <span>Failed to load metrics history</span>
+                <span>{t('app.metricsGraph.failedToLoadMetricsHistory', "Couldn't load metrics history.")}</span>
             </div>
         );
     }
@@ -115,8 +143,8 @@ const MetricsGraph = ({ compact = false, timezone }) => {
         return (
             <div className="metrics-graph-card empty">
                 <TrendingUp size={24} />
-                <span>No historical data yet</span>
-                <span className="muted">Metrics are collected every minute</span>
+                <span>{t('app.metricsGraph.noHistoricalDataYet', 'No historical data yet')}</span>
+                <span className="muted">{t('app.metricsGraph.metricsAreCollectedEveryMinute', 'Metrics are collected every minute')}</span>
             </div>
         );
     }
@@ -145,17 +173,17 @@ const MetricsGraph = ({ compact = false, timezone }) => {
                 <div className="metrics-graph-header">
                     <div className="graph-title">
                         <TrendingUp size={16} />
-                        <span>System Metrics</span>
+                        <span>{t('app.metricsGraph.systemMetrics', 'System metrics')}</span>
                     </div>
                     <div className="period-selector">
                         {periods.map(p => (
-                            <button
+                            <SharedButton variant="unstyled" type="button"
                                 key={p}
                                 className={`period-btn ${period === p ? 'active' : ''}`}
                                 onClick={() => setPeriod(p)}
                             >
                                 {p}
-                            </button>
+                            </SharedButton>
                         ))}
                     </div>
                 </div>
@@ -169,7 +197,7 @@ const MetricsGraph = ({ compact = false, timezone }) => {
                                 </linearGradient>
                             </defs>
                             <XAxis dataKey="time" tick={false} axisLine={false} />
-                            <YAxis domain={[0, 100]} tick={{ fontSize: 10 }} axisLine={false} tickLine={false} />
+                            <YAxis domain={[0, 100]} tick={{ fontSize: 12 }} axisLine={false} tickLine={false} />
                             <Tooltip content={<CustomTooltip />} />
                             <Area
                                 type="monotone"
@@ -204,37 +232,37 @@ const MetricsGraph = ({ compact = false, timezone }) => {
         <div className="metrics-graph-card">
             <div className="metrics-graph-header">
                 <div className="graph-title">
-                    <span>Real-time Performance</span>
+                    <span>{t('app.metricsGraph.realTimePerformance', 'Real-time performance')}</span>
                 </div>
                 <div className="metrics-filter-legend">
-                    <button
+                    <SharedButton variant="unstyled" type="button"
                         className={`filter-btn cpu ${visibleMetrics.cpu ? 'active' : ''}`}
                         onClick={() => toggleMetric('cpu')}
                     >
                         CPU
-                    </button>
-                    <button
+                    </SharedButton>
+                    <SharedButton variant="unstyled" type="button"
                         className={`filter-btn memory ${visibleMetrics.memory ? 'active' : ''}`}
                         onClick={() => toggleMetric('memory')}
                     >
                         RAM
-                    </button>
-                    <button
+                    </SharedButton>
+                    <SharedButton variant="unstyled" type="button"
                         className={`filter-btn disk ${visibleMetrics.disk ? 'active' : ''}`}
                         onClick={() => toggleMetric('disk')}
                     >
-                        Disk
-                    </button>
+                        {t('common.labels.disk', 'Disk')}
+                    </SharedButton>
                 </div>
                 <div className="period-selector">
                     {periods.map(p => (
-                        <button
+                        <SharedButton variant="unstyled" type="button"
                             key={p}
                             className={`period-btn ${period === p ? 'active' : ''}`}
                             onClick={() => setPeriod(p)}
                         >
                             {p}
-                        </button>
+                        </SharedButton>
                     ))}
                 </div>
             </div>
@@ -262,14 +290,14 @@ const MetricsGraph = ({ compact = false, timezone }) => {
                         <CartesianGrid strokeDasharray="3 3" stroke="#27272a" opacity={0.5} />
                         <XAxis
                             dataKey="time"
-                            tick={{ fontSize: 11, fill: '#a1a1aa' }}
+                            tick={{ fontSize: 12, fill: '#a1a1aa' }}
                             axisLine={{ stroke: '#27272a' }}
                             tickLine={false}
                             interval="preserveStartEnd"
                         />
                         <YAxis
                             domain={yDomain}
-                            tick={{ fontSize: 11, fill: '#a1a1aa' }}
+                            tick={{ fontSize: 12, fill: '#a1a1aa' }}
                             axisLine={{ stroke: '#27272a' }}
                             tickLine={false}
                             tickFormatter={(value) => `${value}%`}

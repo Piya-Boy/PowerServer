@@ -1,26 +1,33 @@
+import hashlib
+import hmac
 import uuid
 import secrets
 from datetime import datetime
 from werkzeug.security import generate_password_hash, check_password_hash
 from app import db
+from app.models.mixins import EncryptedSecret, uuid_pk, TimestampMixin, SerializableMixin
+from app.models.json_column_mixin import JsonColumnMixin
 
 
-class ServerGroup(db.Model):
+class ServerGroup(TimestampMixin, db.Model):
     """Group servers for organization"""
     __tablename__ = 'server_groups'
 
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = uuid_pk()
     name = db.Column(db.String(100), nullable=False)
     description = db.Column(db.Text)
     color = db.Column(db.String(7), default='#6366f1')  # Hex color for UI
     icon = db.Column(db.String(50), default='server')  # Icon name
-    parent_id = db.Column(db.String(36), db.ForeignKey('server_groups.id'), nullable=True)
+    parent_id = db.Column(db.String(36), db.ForeignKey('server_groups.id'), nullable=True, index=True)
 
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    # Fleet Management
+    auto_upgrade = db.Column(db.Boolean, default=False)
+    upgrade_channel = db.Column(db.String(20), default='stable')  # stable, beta
+
 
     # Relationships
-    servers = db.relationship('Server', back_populates='group', lazy='dynamic')
+    # Use 'subquery' to eagerly load servers in a single query, avoiding N+1
+    servers = db.relationship('Server', back_populates='group', lazy='subquery')
     children = db.relationship('ServerGroup', backref=db.backref('parent', remote_side=[id]))
 
     def to_dict(self, include_servers=False):
@@ -31,7 +38,9 @@ class ServerGroup(db.Model):
             'color': self.color,
             'icon': self.icon,
             'parent_id': self.parent_id,
-            'server_count': self.servers.count(),
+            'auto_upgrade': self.auto_upgrade,
+            'upgrade_channel': self.upgrade_channel,
+            'server_count': len(self.servers),
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
@@ -43,11 +52,32 @@ class ServerGroup(db.Model):
         return f'<ServerGroup {self.name}>'
 
 
-class Server(db.Model):
+class Server(TimestampMixin, JsonColumnMixin, db.Model):
     """Represents a remote server managed by ServerKit"""
     __tablename__ = 'servers'
 
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    DOCKER_READ_ACTIONS = {
+        'container': {'list', 'inspect', 'logs', 'stats'},
+        'image': {'list'},
+        'volume': {'list'},
+        'network': {'list'},
+        'compose': {'list', 'ps', 'logs'},
+    }
+    SYSTEM_READ_ACTIONS = {'metrics', 'info', 'processes'}
+
+    # Control-plane actions that aren't gated by per-server permissions:
+    # the panel issues these to discover state or refresh metadata, not
+    # to mutate the host. Without this list, an agent with the
+    # 'docker_manager' profile (no 'agent:*' grant) would 403 on the
+    # Refresh button in the System Status card. Authentication still
+    # happens at the JWT layer; this only short-circuits the per-server
+    # ACL.
+    CONTROL_PLANE_ACTIONS = {
+        'agent:recapabilities',
+        'agent:update',
+    }
+
+    id = uuid_pk()
 
     # Basic Info
     name = db.Column(db.String(100), nullable=False)
@@ -56,18 +86,61 @@ class Server(db.Model):
     ip_address = db.Column(db.String(45))  # IPv4 or IPv6
 
     # Organization
-    group_id = db.Column(db.String(36), db.ForeignKey('server_groups.id'), nullable=True)
+    group_id = db.Column(db.String(36), db.ForeignKey('server_groups.id'), nullable=True, index=True)
+    # Workspace scoping (#33). Nullable: existing rows are backfilled to a default
+    # workspace by migration 015; new rows are stamped on create.
+    workspace_id = db.Column(db.Integer, db.ForeignKey('workspaces.id'), nullable=True, index=True)
     tags = db.Column(db.JSON, default=list)  # ["production", "us-east", "docker"]
 
     # Status
-    status = db.Column(db.String(20), default='pending')
+    status = db.Column(db.String(20), default='pending', index=True)
     # pending, connecting, online, offline, error, maintenance
     last_seen = db.Column(db.DateTime)
     last_error = db.Column(db.Text)
 
+    # Onboarding lifecycle (separate from the flat `status` above). Tracks the
+    # provisioning state machine: pending -> validating ->
+    # installing_prerequisites -> installing_docker -> pairing_agent -> ready
+    # (or failed). `onboarding_progress` mirrors the latest log rows as JSON for
+    # cheap reads; the authoritative history is in server_onboarding_logs.
+    onboarding_state = db.Column(db.String(40), nullable=True, default='pending')
+    onboarding_progress = db.Column(db.Text, nullable=True)  # JSON snapshot of recent steps
+    onboarding_updated_at = db.Column(db.DateTime, nullable=True)
+
     # Agent Info
     agent_version = db.Column(db.String(20))
     agent_id = db.Column(db.String(36), unique=True, index=True)  # Agent's UUID
+    auto_upgrade = db.Column(db.Boolean, default=False)
+    upgrade_channel = db.Column(db.String(20), default='stable')  # stable, beta
+
+    # Managed vs observed. Migrations 065/068 have
+    # always carried these columns; the model fields and MANAGEMENT_MODES were
+    # lost in the 2026-07 data loss, which left the survey management-mode
+    # routes raising AttributeError (restored via the migration↔model
+    # drift gate). Observed boxes refuse mutating agent commands;
+    # allow_agent_update_observed is the explicit break-glass that still
+    # permits agent:update on an observed box.
+    MANAGEMENT_MODES = ('managed', 'observed')
+    management_mode = db.Column(db.String(16), nullable=False,
+                                default='managed', server_default='managed')
+    allow_agent_update_observed = db.Column(db.Boolean, nullable=False,
+                                            default=False, server_default='0')
+
+    # Agent permission level (monitor|protect|full). REPORTED BY THE AGENT
+    # only -- no panel API writes it. NULL = unknown/legacy, treated as full.
+    # requested_permission_level is what the install command asked for, kept
+    # only to flag a mismatch with what the agent reports.
+    permission_level = db.Column(db.String(16), nullable=True)
+    permission_level_updated_at = db.Column(db.DateTime, nullable=True)
+    requested_permission_level = db.Column(db.String(16), nullable=True)
+    last_report_at = db.Column(db.DateTime, nullable=True)
+    report_interval_seconds = db.Column(db.Integer, nullable=True)
+    service_checks = db.Column(db.JSON, nullable=True)  # latest state per check
+
+    @property
+    def is_managed(self):
+        """False only for observed boxes."""
+        return (self.management_mode or 'managed') != 'observed'
 
     # System Info (reported by agent)
     os_type = db.Column(db.String(20))  # linux, windows, darwin
@@ -79,6 +152,10 @@ class Server(db.Model):
     total_memory = db.Column(db.BigInteger)  # bytes
     total_disk = db.Column(db.BigInteger)  # bytes
     docker_version = db.Column(db.String(50))
+    # Agent's self-reported footprint (binary dir / config dir) — preferred
+    # over installer-default conventions by target-aware UIs (File Manager).
+    agent_install_dir = db.Column(db.String(255))
+    agent_config_dir = db.Column(db.String(255))
 
     # Security
     api_key_hash = db.Column(db.String(256))  # bcrypt hash
@@ -91,6 +168,12 @@ class Server(db.Model):
     api_key_pending_hash = db.Column(db.String(256))  # Hash of pending new API key
     api_key_pending_prefix = db.Column(db.String(12))  # Prefix of pending new API key
     api_secret_pending_encrypted = db.Column(db.Text)  # Encrypted pending new API secret
+
+    # One crypto path: descriptor-backed accessors over the
+    # *_encrypted columns. Encrypt failures RAISE (the old accessors printed
+    # and silently stored nothing — a data-loss path).
+    api_secret = EncryptedSecret('api_secret_encrypted')
+    api_secret_pending = EncryptedSecret('api_secret_pending_encrypted')
     api_key_rotation_expires = db.Column(db.DateTime)  # When pending key rotation expires
     api_key_rotation_id = db.Column(db.String(36))  # Unique ID for current rotation
     api_key_last_rotated = db.Column(db.DateTime)  # Last successful rotation timestamp
@@ -99,11 +182,21 @@ class Server(db.Model):
     registration_token_hash = db.Column(db.String(256))
     registration_token_expires = db.Column(db.DateTime)
     registered_at = db.Column(db.DateTime)
-    registered_by = db.Column(db.Integer, db.ForeignKey('users.id'))
+    registered_by = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
+
+    # Cached capability snapshot — written every time the agent reports
+    # a Capabilities message, so the panel can render the full Overview
+    # tab even when the agent is offline. Old agents that pre-date these
+    # fields just have NULL here; the UI falls back gracefully.
+    cached_capabilities = db.Column(db.JSON)            # {docker:bool, files:bool, ...}
+    cached_runtimes = db.Column(db.JSON)                # {python:"3.11.4", node:"20.10.0", ...}
+    cached_runtime_managers = db.Column(db.JSON)        # {python:"pyenv-win"|"pyenv"|""}
+    cached_allowed_paths = db.Column(db.JSON)           # ["/var/www", ...]
+    cached_sudo = db.Column(db.String(20))              # "root"|"passwordless"|"unavailable"
+    cached_systemd_json = db.Column(db.Boolean)         # systemctl --output=json supported?
+    capabilities_at = db.Column(db.DateTime)            # when the snapshot was last refreshed
 
     # Timestamps
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
     # Relationships
     group = db.relationship('ServerGroup', back_populates='servers')
@@ -123,9 +216,17 @@ class Server(db.Model):
         api_secret = secrets.token_urlsafe(32)
         return api_key, api_secret
 
+    @staticmethod
+    def registration_token_digest(token):
+        """SHA-256 of a registration token. The token is 256 random bits, so a
+        slow password hash buys nothing, and a fast exact digest lets the
+        public /register route look one row up instead of running a
+        deliberately slow check against every pending server."""
+        return 'sha256$' + hashlib.sha256(token.encode()).hexdigest()
+
     def set_registration_token(self, token):
         """Hash and store registration token"""
-        self.registration_token_hash = generate_password_hash(token)
+        self.registration_token_hash = Server.registration_token_digest(token)
 
     def verify_registration_token(self, token):
         """Verify a registration token"""
@@ -133,7 +234,27 @@ class Server(db.Model):
             return False
         if self.registration_token_expires and datetime.utcnow() > self.registration_token_expires:
             return False
+        if self.registration_token_hash.startswith('sha256$'):
+            return hmac.compare_digest(self.registration_token_hash,
+                                       Server.registration_token_digest(token))
+        # Tokens issued before the digest switch; they expire on their own.
         return check_password_hash(self.registration_token_hash, token)
+
+    @staticmethod
+    def find_by_registration_token(token):
+        """The pending server this token pairs, or None."""
+        server = Server.query.filter_by(
+            registration_token_hash=Server.registration_token_digest(token)).first()
+        if server is not None:
+            return server if server.verify_registration_token(token) else None
+        now = datetime.utcnow()
+        legacy = Server.query.filter(
+            Server.registration_token_hash.isnot(None),
+            ~Server.registration_token_hash.startswith('sha256$'),
+            db.or_(Server.registration_token_expires.is_(None),
+                   Server.registration_token_expires > now),
+        ).all()
+        return next((s for s in legacy if s.verify_registration_token(token)), None)
 
     def set_api_key(self, api_key):
         """Hash and store API key"""
@@ -147,24 +268,26 @@ class Server(db.Model):
         return check_password_hash(self.api_key_hash, api_key)
 
     def set_api_secret_encrypted(self, api_secret):
-        """Encrypt and store the API secret for signature verification"""
-        try:
-            from app.utils.crypto import encrypt_secret
-            self.api_secret_encrypted = encrypt_secret(api_secret)
-        except Exception as e:
-            print(f"Error encrypting API secret: {e}")
-            # Don't fail - system can work without signature verification
+        """Encrypt and store the API secret for signature verification.
+
+        Raises if encryption fails — silently storing nothing would leave an
+        agent "paired" but unable to ever verify a signature.
+        """
+        self.api_secret = api_secret
 
     def get_api_secret(self):
-        """Decrypt and return the API secret"""
-        if not self.api_secret_encrypted:
-            return None
-        try:
-            from app.utils.crypto import decrypt_secret
-            return decrypt_secret(self.api_secret_encrypted)
-        except Exception as e:
-            print(f"Error decrypting API secret: {e}")
-            return None
+        """Decrypt and return the API secret (None if unset/undecryptable)."""
+        return self.api_secret
+
+    def get_pending_api_secret(self):
+        """Decrypt and return the pending API secret used during key rotation.
+
+        Mirrors get_api_secret() for the api_secret_pending_encrypted column so
+        an agent that authenticates with the pending key during a rotation
+        window can have its signature verified against the right secret.
+        Returns None when there is no pending secret or it can't be decrypted.
+        """
+        return self.api_secret_pending
 
     def start_key_rotation(self):
         """
@@ -181,11 +304,7 @@ class Server(db.Model):
         self.api_key_pending_hash = generate_password_hash(new_api_key)
         self.api_key_pending_prefix = new_api_key[:12] if len(new_api_key) >= 12 else new_api_key
 
-        try:
-            from app.utils.crypto import encrypt_secret
-            self.api_secret_pending_encrypted = encrypt_secret(new_api_secret)
-        except Exception as e:
-            print(f"Error encrypting pending API secret: {e}")
+        self.api_secret_pending = new_api_secret
 
         self.api_key_rotation_id = rotation_id
         self.api_key_rotation_expires = datetime.utcnow() + timedelta(minutes=5)
@@ -238,30 +357,139 @@ class Server(db.Model):
 
     def has_permission(self, scope):
         """Check if server/agent has a specific permission scope"""
+        # Control-plane actions (agent:recapabilities, agent:update) are
+        # not gated — they're issued by the panel to discover state and
+        # refresh metadata. Authentication is enforced at the JWT layer.
+        if scope in self.CONTROL_PLANE_ACTIONS:
+            return True
         if not self.permissions:
             return False
         if '*' in self.permissions:
             return True
-        # Check exact match or wildcard
-        scope_parts = scope.split(':')
+
+        candidate_scopes = self._expand_permission_scope(scope)
         for perm in self.permissions:
-            if perm == scope:
-                return True
-            # Check wildcard patterns like 'docker:*'
-            perm_parts = perm.split(':')
-            if len(perm_parts) <= len(scope_parts):
-                match = True
-                for i, part in enumerate(perm_parts):
-                    if part == '*':
-                        break
-                    if i >= len(scope_parts) or part != scope_parts[i]:
-                        match = False
-                        break
-                if match:
+            for candidate in candidate_scopes:
+                if self._permission_matches(perm, candidate):
                     return True
         return False
 
-    def to_dict(self, include_metrics=False):
+    # Verb tokens that mean "read this thing, don't change it." When the
+    # last component of an action matches one of these, the expander
+    # adds a `<namespace>:read` candidate so a permissions list with
+    # only generic read grants doesn't 403 on a specific list/inspect
+    # call.
+    READ_ACTION_VERBS = {
+        'list', 'list_installed', 'list_units',
+        'read', 'get', 'inspect', 'status', 'info',
+        'search', 'logs', 'stats', 'available',
+        'installed', 'current', 'show',
+        # Fleet doctor / survey probes are Observed-safe reads:
+        # they only discover host state, so they classify as reads and expand
+        # to `<ns>:read` rather than `<ns>:write`.
+        'probe', 'survey',
+    }
+
+    @classmethod
+    def is_read_action(cls, action):
+        """Return True when an agent action is a non-mutating read.
+
+        Classified purely by the leaf verb: ``doctor:probe`` / ``systemd:status``
+        are reads (Observed-safe), while ``cron:update`` / ``systemd:restart``
+        are mutating. Used by the fleet doctor to decide whether a command may
+        run under the Observed (read-only) trust level.
+        """
+        parts = action.split(':')
+        return bool(parts) and parts[-1] in cls.READ_ACTION_VERBS
+
+    @classmethod
+    def _expand_permission_scope(cls, scope):
+        """Add profile and legacy aliases for an agent command scope."""
+        candidate_scopes = {scope}
+        scope_parts = scope.split(':')
+
+        if len(scope_parts) >= 3 and scope_parts[0] == 'docker':
+            resource = scope_parts[1]
+            action = scope_parts[2]
+            read_actions = cls.DOCKER_READ_ACTIONS.get(resource, set())
+
+            if action in read_actions:
+                candidate_scopes.add(f'docker:{resource}:read')
+                candidate_scopes.add('docker:read')
+            else:
+                candidate_scopes.add(f'docker:{resource}:write')
+                candidate_scopes.add('docker:write')
+
+        if len(scope_parts) >= 2 and scope_parts[0] == 'system':
+            action = scope_parts[1]
+            if action in cls.SYSTEM_READ_ACTIONS:
+                candidate_scopes.add(f'system:{action}:read')
+                candidate_scopes.add('system:metrics:read')
+                candidate_scopes.add('system:read')
+
+        # Generic read-action expansion for the namespaces we added in
+        # later phases (packages, systemd, runtimes, cloudflared, file,
+        # cron). When the leaf verb is a read (list/info/status/etc.),
+        # accept either an exact match, a `<ns>:read`, a `<ns>:*`, or
+        # any of the legacy `<ns>:<sub>:read` variants. Mutating verbs
+        # fall through to require explicit grants.
+        if scope_parts:
+            namespace = scope_parts[0]
+            tail = scope_parts[-1]
+            if tail in cls.READ_ACTION_VERBS:
+                candidate_scopes.add(f'{namespace}:read')
+                if len(scope_parts) >= 2:
+                    candidate_scopes.add(f'{namespace}:{scope_parts[1]}:read')
+            else:
+                candidate_scopes.add(f'{namespace}:write')
+
+        return candidate_scopes
+
+    @staticmethod
+    def _permission_matches(permission, scope):
+        """Check exact and wildcard patterns like docker:* or docker:container:*."""
+        if permission == scope:
+            return True
+
+        scope_parts = scope.split(':')
+        perm_parts = permission.split(':')
+
+        if len(perm_parts) > len(scope_parts):
+            return False
+
+        for i, part in enumerate(perm_parts):
+            if part == '*':
+                return True
+            if i >= len(scope_parts) or part != scope_parts[i]:
+                return False
+
+        return True
+
+    def _onboarding_progress_list(self):
+        """Decode the cached onboarding_progress JSON snapshot to a list.
+
+        Returns an empty list when unset or malformed so the API/UI never
+        crash on legacy/partial data.
+        """
+        return self._json_read('onboarding_progress', [], expect=list)
+
+    # Emitted by to_dict but not mapped columns: each costs a relationship load
+    # or a JSON walk, so `$select` has to know they exist in order to decline
+    # them. Kept next to to_dict so the two cannot drift.
+    # `services_count` / `domains_count` are added by the list route (they
+    # need the caller's access scope), not by to_dict.
+    DERIVED_FIELDS = ('group_name', 'onboarding_progress', 'latest_metrics',
+                      'services_count', 'domains_count')
+
+    def to_dict(self, include_metrics=False, fields=None):
+        """Serialize the server.
+
+        `fields` (normally from ``$select``) narrows the payload AND skips the
+        derived work. `onboarding_progress` alone is ~29% of a row and is read
+        by exactly one screen; `group_name` is a relationship load. A list that
+        only needs {id, name} should pay for neither.
+        """
+        want = fields.__contains__ if fields is not None else (lambda _key: True)
         result = {
             'id': self.id,
             'name': self.name,
@@ -269,11 +497,21 @@ class Server(db.Model):
             'hostname': self.hostname,
             'ip_address': self.ip_address,
             'group_id': self.group_id,
-            'group_name': self.group.name if self.group else None,
+            'workspace_id': self.workspace_id,
             'tags': self.tags or [],
             'status': self.status,
             'last_seen': self.last_seen.isoformat() if self.last_seen else None,
             'last_error': self.last_error,
+            'management_mode': self.management_mode or 'managed',
+            'allow_agent_update_observed': bool(self.allow_agent_update_observed),
+            'permission_level': self.permission_level,
+            'permission_level_effective': self.permission_level or 'full',
+            'permission_level_updated_at': self.permission_level_updated_at.isoformat() if self.permission_level_updated_at else None,
+            'requested_permission_level': self.requested_permission_level,
+            'last_report_at': self.last_report_at.isoformat() if self.last_report_at else None,
+            'service_checks': self.service_checks or [],
+            'onboarding_state': self.onboarding_state,
+            'onboarding_updated_at': self.onboarding_updated_at.isoformat() if self.onboarding_updated_at else None,
             'agent_version': self.agent_version,
             'agent_id': self.agent_id,
             'os_type': self.os_type,
@@ -285,6 +523,8 @@ class Server(db.Model):
             'total_memory': self.total_memory,
             'total_disk': self.total_disk,
             'docker_version': self.docker_version,
+            'agent_install_dir': self.agent_install_dir,
+            'agent_config_dir': self.agent_config_dir,
             'permissions': self.permissions or [],
             'allowed_ips': self.allowed_ips or [],
             'api_key_last_rotated': self.api_key_last_rotated.isoformat() if self.api_key_last_rotated else None,
@@ -292,8 +532,17 @@ class Server(db.Model):
             'created_at': self.created_at.isoformat() if self.created_at else None,
             'updated_at': self.updated_at.isoformat() if self.updated_at else None,
         }
-        if include_metrics:
-            # Get latest metrics
+        if fields is not None:
+            result = {key: value for key, value in result.items() if key in fields}
+
+        # The derived three, each skippable.
+        if want('group_name'):
+            result['group_name'] = self.group.name if self.group else None
+        if want('onboarding_progress'):
+            result['onboarding_progress'] = self._onboarding_progress_list()
+        if include_metrics and want('latest_metrics'):
+            # `metrics` is lazy='dynamic', so this is a query per server — the
+            # list route batches it instead and never passes include_metrics.
             latest = self.metrics.order_by(ServerMetrics.timestamp.desc()).first()
             if latest:
                 result['latest_metrics'] = latest.to_dict()
@@ -303,11 +552,17 @@ class Server(db.Model):
         return f'<Server {self.name}>'
 
 
-class ServerMetrics(db.Model):
+class ServerMetrics(SerializableMixin, db.Model):
     """Historical metrics from servers"""
     __tablename__ = 'server_metrics'
 
-    id = db.Column(db.BigInteger, primary_key=True, autoincrement=True)
+    # SQLite only autoincrements when the column type is exactly INTEGER
+    # PRIMARY KEY (rowid alias). With BigInteger every insert failed with
+    # "NOT NULL constraint failed: server_metrics.id" and no metrics ever
+    # got stored — exactly the silent dashboard-zeroes symptom we just
+    # tracked down. Integer caps at ~2.1B rows which at 1 sample/sec is
+    # ~68 years per server, plenty.
+    id = db.Column(db.Integer, primary_key=True, autoincrement=True)
     server_id = db.Column(db.String(36), db.ForeignKey('servers.id'), nullable=False, index=True)
 
     timestamp = db.Column(db.DateTime, default=datetime.utcnow, index=True)
@@ -336,33 +591,15 @@ class ServerMetrics(db.Model):
         db.Index('ix_server_metrics_server_time', 'server_id', 'timestamp'),
     )
 
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'server_id': self.server_id,
-            'timestamp': self.timestamp.isoformat() if self.timestamp else None,
-            'cpu_percent': self.cpu_percent,
-            'memory_percent': self.memory_percent,
-            'memory_used': self.memory_used,
-            'disk_percent': self.disk_percent,
-            'disk_used': self.disk_used,
-            'network_rx': self.network_rx,
-            'network_tx': self.network_tx,
-            'network_rx_rate': self.network_rx_rate,
-            'network_tx_rate': self.network_tx_rate,
-            'container_count': self.container_count,
-            'container_running': self.container_running,
-            'extra': self.extra,
-        }
 
 
-class ServerCommand(db.Model):
+class ServerCommand(SerializableMixin, db.Model):
     """Audit log of commands executed on servers"""
     __tablename__ = 'server_commands'
 
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = uuid_pk()
     server_id = db.Column(db.String(36), db.ForeignKey('servers.id'), nullable=False, index=True)
-    user_id = db.Column(db.Integer, db.ForeignKey('users.id'))
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
 
     # Command details
     command_type = db.Column(db.String(50))  # docker:container:start, system:exec, etc.
@@ -378,32 +615,27 @@ class ServerCommand(db.Model):
     error = db.Column(db.Text)
     exit_code = db.Column(db.Integer)
 
+    # Retry / offline queue
+    retry_count = db.Column(db.Integer, default=0)
+    max_retries = db.Column(db.Integer, default=3)
+    next_retry_at = db.Column(db.DateTime)
+    backoff_seconds = db.Column(db.Integer, default=30)  # initial backoff, doubles each retry
+    queued = db.Column(db.Boolean, default=False)  # True when agent was offline at send time
+
     created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     server = db.relationship('Server', back_populates='commands')
 
-    def to_dict(self):
-        return {
-            'id': self.id,
-            'server_id': self.server_id,
-            'user_id': self.user_id,
-            'command_type': self.command_type,
-            'command_data': self.command_data,
-            'status': self.status,
-            'started_at': self.started_at.isoformat() if self.started_at else None,
-            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
-            'result': self.result,
-            'error': self.error,
-            'exit_code': self.exit_code,
-            'created_at': self.created_at.isoformat() if self.created_at else None,
-        }
+    # Serialization comes from SerializableMixin; these columns stay out
+    # of API payloads (parity with the deleted hand-written to_dict).
+    __serialize_exclude__ = ('backoff_seconds', 'next_retry_at')
 
 
-class AgentSession(db.Model):
+class AgentSession(SerializableMixin, db.Model):
     """Active agent WebSocket sessions"""
     __tablename__ = 'agent_sessions'
 
-    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    id = uuid_pk()
     server_id = db.Column(db.String(36), db.ForeignKey('servers.id'), nullable=False, index=True)
 
     session_token = db.Column(db.String(256))  # Current session token
@@ -414,20 +646,125 @@ class AgentSession(db.Model):
     ip_address = db.Column(db.String(45))
     user_agent = db.Column(db.String(255))  # Agent version info
 
+    # Latency tracking
+    heartbeat_latency_ms = db.Column(db.Float)  # Latest heartbeat round-trip latency
+    avg_latency_ms = db.Column(db.Float)  # Running average latency
+    latency_samples = db.Column(db.Integer, default=0)  # Number of samples in average
+
     is_active = db.Column(db.Boolean, default=True, index=True)
     disconnected_at = db.Column(db.DateTime)
     disconnect_reason = db.Column(db.String(100))
 
     server = db.relationship('Server', back_populates='sessions')
 
+    def update_latency(self, latency_ms):
+        """Update latency with exponential moving average"""
+        self.heartbeat_latency_ms = latency_ms
+        if self.avg_latency_ms is None or self.latency_samples == 0:
+            self.avg_latency_ms = latency_ms
+            self.latency_samples = 1
+        else:
+            # EMA with alpha = 0.2 for smoothing
+            alpha = 0.2
+            self.avg_latency_ms = alpha * latency_ms + (1 - alpha) * self.avg_latency_ms
+            self.latency_samples += 1
+
+    # Serialization comes from SerializableMixin; these columns stay out
+    # of API payloads (parity with the deleted hand-written to_dict).
+    __serialize_exclude__ = ('latency_samples', 'session_token', 'socket_id', 'user_agent')
+
+
+class AgentRollout(TimestampMixin, db.Model):
+    """Tracks staged rollout progress"""
+    __tablename__ = 'agent_rollouts'
+
+    id = uuid_pk()
+    version_id = db.Column(db.String(36), db.ForeignKey('agent_versions.id'), nullable=False, index=True)
+    group_id = db.Column(db.String(36), db.ForeignKey('server_groups.id'), nullable=True, index=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id'), index=True)
+
+    # Configuration
+    batch_size = db.Column(db.Integer, default=5)
+    delay_minutes = db.Column(db.Integer, default=10)
+    strategy = db.Column(db.String(20), default='staged')  # staged, all, canary
+
+    # Progress
+    status = db.Column(db.String(20), default='pending')  # pending, running, paused, completed, failed, cancelled
+    total_servers = db.Column(db.Integer, default=0)
+    processed_servers = db.Column(db.Integer, default=0)
+    failed_servers = db.Column(db.Integer, default=0)
+    current_wave = db.Column(db.Integer, default=0)
+
+    # Results per server
+    server_results = db.Column(db.JSON, default=list)  # [{server_id, status, error, wave}]
+
+    error = db.Column(db.Text)
+
+    started_at = db.Column(db.DateTime)
+    completed_at = db.Column(db.DateTime)
+
+    # Parent-side backref so the delete-cascade policy covers the NOT NULL FK.
+    version = db.relationship('AgentVersion',
+                              backref=db.backref('rollouts', lazy='dynamic'))
+
     def to_dict(self):
         return {
             'id': self.id,
-            'server_id': self.server_id,
-            'connected_at': self.connected_at.isoformat() if self.connected_at else None,
-            'last_heartbeat': self.last_heartbeat.isoformat() if self.last_heartbeat else None,
-            'ip_address': self.ip_address,
-            'is_active': self.is_active,
-            'disconnected_at': self.disconnected_at.isoformat() if self.disconnected_at else None,
-            'disconnect_reason': self.disconnect_reason,
+            'version_id': self.version_id,
+            'version': self.version.version if self.version else None,
+            'group_id': self.group_id,
+            'user_id': self.user_id,
+            'batch_size': self.batch_size,
+            'delay_minutes': self.delay_minutes,
+            'strategy': self.strategy,
+            'status': self.status,
+            'total_servers': self.total_servers,
+            'processed_servers': self.processed_servers,
+            'failed_servers': self.failed_servers,
+            'current_wave': self.current_wave,
+            'server_results': self.server_results or [],
+            'error': self.error,
+            'started_at': self.started_at.isoformat() if self.started_at else None,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
         }
+
+
+class AgentVersion(TimestampMixin, db.Model):
+    """Available agent versions and compatibility matrix"""
+    __tablename__ = 'agent_versions'
+
+    id = uuid_pk()
+    version = db.Column(db.String(20), nullable=False, unique=True)
+    channel = db.Column(db.String(20), default='stable')  # stable, beta
+    
+    # Compatibility
+    min_panel_version = db.Column(db.String(20))
+    max_panel_version = db.Column(db.String(20))
+    
+    # Metadata
+    release_notes = db.Column(db.Text)
+    is_active = db.Column(db.Boolean, default=True)
+    published_at = db.Column(db.DateTime, default=datetime.utcnow)
+    
+    # Assets (mapped by platform: linux-amd64, windows-amd64, etc.)
+    assets = db.Column(db.JSON)  # {"linux-amd64": "url", "checksums": "url"}
+    
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'version': self.version,
+            'channel': self.channel,
+            'min_panel_version': self.min_panel_version,
+            'max_panel_version': self.max_panel_version,
+            'release_notes': self.release_notes,
+            'is_active': self.is_active,
+            'published_at': self.published_at.isoformat() if self.published_at else None,
+            'assets': self.assets or {},
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'updated_at': self.updated_at.isoformat() if self.updated_at else None,
+        }
+
+    def __repr__(self):
+        return f'<AgentVersion {self.version}>'

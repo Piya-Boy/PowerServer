@@ -4,14 +4,22 @@ import os
 import json
 import shutil
 import subprocess
+import logging
 from datetime import datetime
 from typing import Dict, Optional
+
+from app.utils.system import app_process_env, run_checked
+from app.utils.git_security import git_argv, git_env, validate_ref_name
+from app.services.deploy_lock import with_deploy_lock
+
+logger = logging.getLogger(__name__)
 
 
 class GitDeployService:
     """Service for managing git-based deployments."""
 
     @classmethod
+    @with_deploy_lock('webhook deploy')
     def deploy(cls, app_id: int, webhook_id: int = None, commit_sha: str = None,
                commit_message: str = None, branch: str = None,
                triggered_by: str = 'webhook') -> Dict:
@@ -33,9 +41,11 @@ class GitDeployService:
         from app.models import Application, GitWebhook, GitDeployment
         from app.services.docker_service import DockerService
 
-        app = Application.query.get(app_id)
+        # query_active: a webhook can still fire for a deleted app — this pulls
+        # code and rebuilds/restarts containers, so a tombstone must not deploy.
+        app = Application.query_active().filter_by(id=app_id).first()
         if not app:
-            return {'success': False, 'error': 'Application not found'}
+            return {'success': False, 'error': 'Service not found'}
 
         webhook = GitWebhook.query.get(webhook_id) if webhook_id else None
 
@@ -65,6 +75,16 @@ class GitDeployService:
             snapshot = cls._create_snapshot(app)
             deployment.snapshot_data = json.dumps(snapshot)
 
+            # Also capture an immutable *config* snapshot (env keys + masked
+            # values, domains, image, volumes, build method) for the deployment
+            # timeline / config diff. Best-effort: never block a deploy. Note we
+            # don't link a Deployment FK here — this path uses GitDeployment.
+            try:
+                from app.services.configuration_service import ConfigurationService
+                ConfigurationService.create_snapshot(app)
+            except Exception as cfg_err:
+                logger.warning('Config snapshot capture failed (git deploy): %s', cfg_err)
+
             logs = []
 
             # Step 1: Pre-deployment script
@@ -84,14 +104,17 @@ class GitDeployService:
 
             if not pull_result.get('success'):
                 raise Exception(f"Git pull failed: {pull_result.get('error')}")
+            if not deployment.commit_sha:
+                # A manual deploy names no commit: record what the pull
+                # checked out, never what was live before it.
+                head = run_checked(['git', 'rev-parse', 'HEAD'], cwd=app.root_path, timeout=10)
+                if head['success']:
+                    deployment.commit_sha = head['output'].strip()[:40] or None
 
             # Step 3: Restart application
             logs.append("\n=== Restarting application ===")
 
-            if webhook and webhook.zero_downtime:
-                restart_result = cls._zero_downtime_restart(app)
-            else:
-                restart_result = cls._standard_restart(app)
+            restart_result = cls._standard_restart(app)
 
             deployment.deploy_output = '\n'.join(logs) + '\n' + restart_result.get('output', '')
 
@@ -146,6 +169,7 @@ class GitDeployService:
             }
 
     @classmethod
+    @with_deploy_lock('rollback')
     def rollback(cls, app_id: int, target_version: int = None) -> Dict:
         """
         Rollback to a previous deployment version.
@@ -161,9 +185,9 @@ class GitDeployService:
         from app.models import Application, GitDeployment
         from app.services.docker_service import DockerService
 
-        app = Application.query.get(app_id)
+        app = Application.query_active().filter_by(id=app_id).first()
         if not app:
-            return {'success': False, 'error': 'Application not found'}
+            return {'success': False, 'error': 'Service not found'}
 
         # Get current deployment
         current = GitDeployment.query.filter_by(app_id=app_id, status='success')\
@@ -298,9 +322,9 @@ class GitDeployService:
         """Trigger a manual deployment."""
         from app.models import Application, GitWebhook
 
-        app = Application.query.get(app_id)
+        app = Application.query_active().filter_by(id=app_id).first()
         if not app:
-            return {'success': False, 'error': 'Application not found'}
+            return {'success': False, 'error': 'Service not found'}
 
         # Find webhook for this app to get settings
         webhook = GitWebhook.query.filter_by(app_id=app_id, is_active=True).first()
@@ -324,31 +348,32 @@ class GitDeployService:
         if not os.path.exists(git_dir):
             return {'success': False, 'error': 'Not a git repository'}
 
+        # The branch flows in from API bodies and webhook configs; validate it
+        # and terminate options with '--' so it cannot be parsed as a git flag
+        # (GHSA-8vx6-432p-h62q).
+        ref_error = validate_ref_name(branch, 'branch')
+        if ref_error:
+            return {'success': False, 'error': ref_error}
+
         try:
             # Fetch and reset to remote branch
             commands = [
-                ['git', 'fetch', 'origin', branch],
-                ['git', 'reset', '--hard', f'origin/{branch}']
+                git_argv('fetch', 'origin', '--', branch),
+                git_argv('reset', '--hard', f'origin/{branch}')
             ]
 
             output = []
             for cmd in commands:
-                result = subprocess.run(
-                    cmd,
-                    cwd=path,
-                    capture_output=True,
-                    text=True,
-                    timeout=120
-                )
+                result = run_checked(cmd, cwd=path, timeout=120, env=git_env())
                 output.append(f"$ {' '.join(cmd)}")
-                output.append(result.stdout)
-                if result.stderr:
-                    output.append(result.stderr)
+                output.append(result['output'])
+                if result['stderr']:
+                    output.append(result['stderr'])
 
-                if result.returncode != 0:
+                if not result['success']:
                     return {
                         'success': False,
-                        'error': result.stderr,
+                        'error': result['error'],
                         'output': '\n'.join(output)
                     }
 
@@ -363,17 +388,54 @@ class GitDeployService:
             return {'success': False, 'error': str(e)}
 
     @classmethod
-    def _standard_restart(cls, app) -> Dict:
-        """Standard restart - stop then start."""
+    def _standard_restart(cls, app, log_callback=None) -> Dict:
+        """Standard restart - validate, build, then stop and start.
+
+        The default webhook path. It used to go straight to ``compose down``,
+        so a commit that broke the compose file or the build took the site down
+        and left it down. The preflight now validates the compose
+        and builds the images to completion while the old containers are still
+        serving; only then is anything stopped.
+        """
         from app.services.docker_service import DockerService
+        from app.services import deploy_preflight_service as preflight
 
         output = []
 
-        # Stop
+        def _log(line: str) -> None:
+            output.append(line)
+            if log_callback:
+                try:
+                    log_callback(line)
+                except Exception:
+                    pass
+
+        if getattr(app, 'slot_deploys_enabled', False):
+            # A slot app never stops its live stack: the whole
+            # deploy — preflight, slot boot, gate, switch, watch — runs through
+            # the deploy pipeline, which records it as a Deployment too. The
+            # deploy lock is already held by this thread.
+            from app.services.deployment_service import DeploymentService
+            result = DeploymentService._deploy_locked(app.id, None, False, 'webhook', None, _log)
+            return {'success': bool(result.get('success')), 'output': '\n'.join(output),
+                    'error': result.get('error')}
+
+        checks = preflight.preflight_compose_project(app.root_path, log=_log)
+        if not checks.ok:
+            # Nothing was stopped — the previous release is still serving.
+            return {
+                'success': False,
+                'output': '\n'.join(output),
+                'error': checks.error,
+                'preflight': checks.to_dict(),
+            }
+
+        # ---- switchover: past this line the live stack is down -------------
         stop_result = DockerService.compose_down(app.root_path)
         output.append(f"Stop: {stop_result.get('message', stop_result.get('error', 'Unknown'))}")
 
-        # Build and start
+        # Build and start (the build is a cache hit — the preflight already
+        # built these images before anything was stopped)
         up_result = DockerService.compose_up(app.root_path, detach=True, build=True)
         output.append(f"Start: {up_result.get('message', up_result.get('error', 'Unknown'))}")
 
@@ -384,82 +446,16 @@ class GitDeployService:
         }
 
     @classmethod
-    def _zero_downtime_restart(cls, app) -> Dict:
-        """Zero-downtime restart using rolling update."""
-        from app.services.docker_service import DockerService
-
-        output = []
-
-        try:
-            # Build new images first
-            build_result = subprocess.run(
-                ['docker', 'compose', 'build'],
-                cwd=app.root_path,
-                capture_output=True,
-                text=True,
-                timeout=300
-            )
-            output.append(f"Build: {build_result.stdout}")
-
-            if build_result.returncode != 0:
-                return {
-                    'success': False,
-                    'error': build_result.stderr,
-                    'output': '\n'.join(output)
-                }
-
-            # Rolling update - start new containers before stopping old
-            up_result = subprocess.run(
-                ['docker', 'compose', 'up', '-d', '--no-deps', '--scale', 'web=2'],
-                cwd=app.root_path,
-                capture_output=True,
-                text=True,
-                timeout=120
-            )
-
-            # Wait for new container to be healthy
-            import time
-            time.sleep(5)
-
-            # Scale back down
-            scale_result = subprocess.run(
-                ['docker', 'compose', 'up', '-d', '--no-deps', '--scale', 'web=1'],
-                cwd=app.root_path,
-                capture_output=True,
-                text=True,
-                timeout=60
-            )
-
-            output.append(f"Rolling update completed")
-
-            return {
-                'success': True,
-                'output': '\n'.join(output)
-            }
-
-        except subprocess.TimeoutExpired:
-            return {'success': False, 'error': 'Restart timed out', 'output': '\n'.join(output)}
-        except Exception as e:
-            return {'success': False, 'error': str(e), 'output': '\n'.join(output)}
-
-    @classmethod
     def _run_script(cls, script: str, cwd: str) -> Dict:
         """Run a deployment script."""
         try:
-            result = subprocess.run(
-                script,
-                shell=True,
-                cwd=cwd,
-                capture_output=True,
-                text=True,
-                timeout=300,
-                env={**os.environ, 'DEPLOY_DIR': cwd}
-            )
+            result = run_checked(['bash', '-c', script], cwd=cwd, timeout=300,
+                                 env=app_process_env({'DEPLOY_DIR': cwd}))
 
             return {
-                'success': result.returncode == 0,
-                'output': result.stdout + result.stderr,
-                'error': result.stderr if result.returncode != 0 else None
+                'success': result['success'],
+                'output': result['output'] + result['stderr'],
+                'error': result['error'],
             }
 
         except subprocess.TimeoutExpired:
@@ -490,15 +486,10 @@ class GitDeployService:
 
         # Capture current git commit
         try:
-            result = subprocess.run(
-                ['git', 'rev-parse', 'HEAD'],
-                cwd=app.root_path,
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            if result.returncode == 0:
-                snapshot['commit_sha'] = result.stdout.strip()
+            result = run_checked(['git', 'rev-parse', 'HEAD'],
+                                 cwd=app.root_path, timeout=10)
+            if result['success']:
+                snapshot['commit_sha'] = result['output'].strip()
         except Exception:
             pass
 
@@ -519,17 +510,12 @@ class GitDeployService:
 
             # Checkout specific commit if available
             if snapshot.get('commit_sha'):
-                result = subprocess.run(
-                    ['git', 'checkout', snapshot['commit_sha']],
-                    cwd=app.root_path,
-                    capture_output=True,
-                    text=True,
-                    timeout=60
-                )
-                if result.returncode == 0:
+                result = run_checked(['git', 'checkout', snapshot['commit_sha']],
+                                     cwd=app.root_path, timeout=60)
+                if result['success']:
                     output.append(f"Checked out commit {snapshot['commit_sha'][:7]}")
                 else:
-                    output.append(f"Warning: Could not checkout commit: {result.stderr}")
+                    output.append(f"Warning: Could not checkout commit: {result['error']}")
 
             return {
                 'success': True,

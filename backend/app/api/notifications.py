@@ -1,24 +1,26 @@
+import hashlib
+import hmac
+import json
+
 from flask import Blueprint, request, jsonify
 from flask_jwt_extended import jwt_required, get_jwt_identity
+from app.middleware.rbac import admin_required
 from app.models import User, NotificationPreferences
 from app import db
 from app.services.notification_service import NotificationService
+from app.services.settings_service import SettingsService
+from app.services.bounce_service import BounceService
+from app.notifications.service import NotificationBusService
+from app.notifications.providers import EmailProviderService, SUPPORTED as EMAIL_PROVIDERS
+from app.api._request import json_object
+
+# Header carrying the provider's HMAC-SHA256 of the raw request body, formatted
+# as ``sha256=<hexdigest>`` (GitHub-style). The shared secret is
+# ``notify.inbound_secret``; the endpoint 404s until it is configured.
+INBOUND_SIGNATURE_HEADER = 'X-ServerKit-Signature'
+INBOUND_SECRET_KEY = 'notify.inbound_secret'
 
 notifications_bp = Blueprint('notifications', __name__)
-
-
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
 
 
 @notifications_bp.route('/status', methods=['GET'])
@@ -30,7 +32,6 @@ def get_status():
 
 
 @notifications_bp.route('/config', methods=['GET'])
-@jwt_required()
 @admin_required
 def get_config():
     """Get notification configuration."""
@@ -60,11 +61,10 @@ def get_config():
 
 
 @notifications_bp.route('/config/<channel>', methods=['PUT'])
-@jwt_required()
 @admin_required
 def update_channel_config(channel):
     """Update configuration for a specific notification channel."""
-    data = request.get_json()
+    data = json_object()
     if not data:
         return jsonify({'error': 'No data provided'}), 400
 
@@ -101,7 +101,6 @@ def update_channel_config(channel):
 
 
 @notifications_bp.route('/test/<channel>', methods=['POST'])
-@jwt_required()
 @admin_required
 def test_channel(channel):
     """Send a test notification to a specific channel."""
@@ -114,7 +113,6 @@ def test_channel(channel):
 
 
 @notifications_bp.route('/test', methods=['POST'])
-@jwt_required()
 @admin_required
 def test_all_channels():
     """Send a test notification to all enabled channels."""
@@ -166,7 +164,14 @@ def get_user_preferences():
     """Get current user's notification preferences."""
     current_user_id = get_jwt_identity()
     prefs = NotificationPreferences.get_or_create(current_user_id)
-    return jsonify(prefs.to_dict()), 200
+    payload = prefs.to_dict()
+    # Bounce/complaint suppression status for the address email would go to
+    # (personal override, else account email). Null when the address is clean.
+    user = User.query.get(current_user_id)
+    email = prefs.email or (user.email if user else None)
+    state = BounceService.state_for(email) if email else None
+    payload['email_status'] = state.to_dict() if state is not None else None
+    return jsonify(payload), 200
 
 
 @notifications_bp.route('/preferences', methods=['PUT'])
@@ -174,7 +179,7 @@ def get_user_preferences():
 def update_user_preferences():
     """Update current user's notification preferences."""
     current_user_id = get_jwt_identity()
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400
@@ -220,12 +225,8 @@ def update_user_preferences():
         if 'end' in qh:
             prefs.quiet_hours_end = qh['end']
 
-    try:
-        db.session.commit()
-        return jsonify({'success': True, 'preferences': prefs.to_dict()}), 200
-    except Exception as e:
-        db.session.rollback()
-        return jsonify({'error': str(e)}), 500
+    db.session.commit()
+    return jsonify({'success': True, 'preferences': prefs.to_dict()}), 200
 
 
 @notifications_bp.route('/preferences/test', methods=['POST'])
@@ -293,3 +294,312 @@ def test_user_notification():
         'success': all_success,
         'results': results
     }), 200 if all_success else 207
+
+
+# ==========================================
+# IN-APP NOTIFICATION CENTER (the bell + history)
+# ==========================================
+
+@notifications_bp.route('/inbox', methods=['GET'])
+@jwt_required()
+def get_inbox():
+    """List the current user's in-app notifications, newest first."""
+    user_id = int(get_jwt_identity())
+    limit = min(request.args.get('limit', 20, type=int), 100)
+    offset = request.args.get('offset', 0, type=int)
+    unread_only = request.args.get('unread', '').lower() in ('1', 'true', 'yes')
+    category = request.args.get('category') or None
+    severity = request.args.get('severity') or None
+    items = NotificationBusService.inbox(user_id, limit=limit, offset=offset,
+                                         unread_only=unread_only,
+                                         category=category, severity=severity)
+    return jsonify({
+        'items': items,
+        'unread_count': NotificationBusService.unread_count(user_id),
+    }), 200
+
+
+@notifications_bp.route('/inbox/unread-count', methods=['GET'])
+@jwt_required()
+def get_unread_count():
+    """Lightweight unread count for the bell badge."""
+    user_id = int(get_jwt_identity())
+    return jsonify({'count': NotificationBusService.unread_count(user_id)}), 200
+
+
+@notifications_bp.route('/inbox/<int:delivery_id>/read', methods=['POST'])
+@jwt_required()
+def mark_inbox_read(delivery_id):
+    """Mark one in-app notification as read."""
+    user_id = int(get_jwt_identity())
+    if not NotificationBusService.mark_read(user_id, delivery_id):
+        return jsonify({'error': 'Notification not found'}), 404
+    return jsonify({'success': True, 'unread_count': NotificationBusService.unread_count(user_id)}), 200
+
+
+@notifications_bp.route('/inbox/read-all', methods=['POST'])
+@jwt_required()
+def mark_inbox_all_read():
+    """Mark all of the current user's in-app notifications as read.
+
+    Optional ``category`` / ``severity`` query params mark only that group.
+    """
+    user_id = int(get_jwt_identity())
+    category = request.args.get('category') or None
+    severity = request.args.get('severity') or None
+    updated = NotificationBusService.mark_all_read(user_id, category=category,
+                                                   severity=severity)
+    return jsonify({'success': True, 'updated': updated,
+                    'unread_count': NotificationBusService.unread_count(user_id)}), 200
+
+
+# ==========================================
+# DELIVERY LOG / OPS (admin)
+# ==========================================
+
+@notifications_bp.route('/admin/deliveries', methods=['GET'])
+@admin_required
+def admin_delivery_log():
+    """List recent deliveries across all users, with status/channel filters."""
+    status = request.args.get('status') or None
+    channel = request.args.get('channel') or None
+    limit = min(request.args.get('limit', 50, type=int), 200)
+    offset = request.args.get('offset', 0, type=int)
+    return jsonify({
+        'deliveries': NotificationBusService.delivery_log(
+            status=status, channel=channel, limit=limit, offset=offset),
+        'stats': NotificationBusService.delivery_stats(),
+    }), 200
+
+
+@notifications_bp.route('/admin/deliveries/<int:delivery_id>/retry', methods=['POST'])
+@admin_required
+def admin_retry_delivery(delivery_id):
+    """Re-queue a failed delivery for another attempt."""
+    result = NotificationBusService.retry_delivery(delivery_id)
+    if result is None:
+        return jsonify({'error': 'Delivery not found'}), 404
+    return jsonify({'success': True, 'delivery': result}), 200
+
+
+# ==========================================
+# ORG CHAT / WEBHOOK CONNECTIONS (admin)
+# ==========================================
+
+@notifications_bp.route('/admin/chat-connections', methods=['GET'])
+@admin_required
+def list_chat_connections():
+    """List org chat/webhook connections + the catalog of supported kinds."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    from app.models.chat_webhook import ChatWebhookConnection
+    return jsonify({
+        'connections': [c.to_dict() for c in ChatWebhookService.list_all()],
+        'kinds': list(ChatWebhookConnection.KINDS),
+    }), 200
+
+
+@notifications_bp.route('/admin/chat-connections', methods=['POST'])
+@admin_required
+def add_chat_connection():
+    """Create a chat/webhook connection (destination + secret encrypted)."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    data = json_object()
+    data['created_by'] = int(get_jwt_identity())
+    try:
+        conn = ChatWebhookService.add(data)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    return jsonify({'connection': conn.to_dict()}), 201
+
+
+@notifications_bp.route('/admin/chat-connections/<int:conn_id>', methods=['PUT'])
+@admin_required
+def update_chat_connection(conn_id):
+    """Update mutable chat connection metadata and credentials."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    data = request.get_json(silent=True)
+    if data is None and not request.is_json:
+        data = {}
+    try:
+        conn = ChatWebhookService.update(conn_id, data)
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    if conn is None:
+        return jsonify({'error': 'Connection not found'}), 404
+    return jsonify({'success': True, 'connection': conn.to_dict()}), 200
+
+
+@notifications_bp.route('/admin/chat-connections/<int:conn_id>/test', methods=['POST'])
+@admin_required
+def test_chat_connection(conn_id):
+    """Send a synchronous test through one chat connection."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    result = ChatWebhookService.test(conn_id)
+    if result is None:
+        return jsonify({'error': 'Connection not found'}), 404
+    return jsonify(result), 200 if result.get('success') else 400
+
+
+@notifications_bp.route('/admin/chat-connections/<int:conn_id>/default', methods=['POST'])
+@admin_required
+def set_default_chat_connection(conn_id):
+    """Select the active administrative default for a connection kind."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    conn = ChatWebhookService.set_default(conn_id)
+    if conn is None:
+        return jsonify({'error': 'Connection not found'}), 404
+    return jsonify({'success': True, 'connection': conn.to_dict()}), 200
+
+
+@notifications_bp.route('/admin/chat-connections/<int:conn_id>', methods=['DELETE'])
+@admin_required
+def delete_chat_connection(conn_id):
+    """Delete a chat/webhook connection (promotes a new per-kind default)."""
+    from app.services.chat_webhook_service import ChatWebhookService
+    if not ChatWebhookService.delete(conn_id):
+        return jsonify({'error': 'Connection not found'}), 404
+    return jsonify({'success': True}), 200
+
+
+# ==========================================
+# EMAIL PROVIDER INTEGRATIONS (admin)
+# ==========================================
+
+@notifications_bp.route('/admin/email-providers', methods=['GET'])
+@admin_required
+def list_email_providers():
+    """List configured email providers + the catalog of supported types."""
+    catalog = {
+        key: {'name': spec['name'], 'fields': spec['fields'], 'secrets': spec['secrets']}
+        for key, spec in EMAIL_PROVIDERS.items()
+    }
+    return jsonify({
+        'providers': [p.to_dict() for p in EmailProviderService.list_providers()],
+        'supported': catalog,
+    }), 200
+
+
+@notifications_bp.route('/admin/email-providers', methods=['POST'])
+@admin_required
+def add_email_provider():
+    """Add an email provider, then validate its credentials."""
+    data = json_object()
+    try:
+        provider = EmailProviderService.add_provider(data, user_id=int(get_jwt_identity()))
+    except ValueError as exc:
+        return jsonify({'error': str(exc)}), 400
+    test = EmailProviderService.test_provider(provider.id)
+    return jsonify({'provider': provider.to_dict(), 'test': test}), 201
+
+
+@notifications_bp.route('/admin/email-providers/<int:provider_id>/test', methods=['POST'])
+@admin_required
+def test_email_provider(provider_id):
+    """Validate a provider's credentials without sending."""
+    result = EmailProviderService.test_provider(provider_id)
+    return jsonify(result), 200 if result.get('success') else 400
+
+
+@notifications_bp.route('/admin/email-providers/<int:provider_id>', methods=['PUT'])
+@admin_required
+def update_email_provider(provider_id):
+    """Update a provider's usage flags (uses_notifications / uses_relay /
+    relay_priority). uses_relay applies only to SMTP."""
+    row = EmailProviderService.update_usage(provider_id, json_object())
+    if row is None:
+        return jsonify({'error': 'Provider not found'}), 404
+    return jsonify({'success': True, 'provider': row.to_dict()}), 200
+
+
+@notifications_bp.route('/admin/email-providers/<int:provider_id>/default', methods=['POST'])
+@admin_required
+def set_default_email_provider(provider_id):
+    """Make a provider the default transport."""
+    row = EmailProviderService.set_default(provider_id)
+    if row is None:
+        return jsonify({'error': 'Provider not found'}), 404
+    return jsonify({'success': True, 'provider': row.to_dict()}), 200
+
+
+@notifications_bp.route('/admin/email-providers/<int:provider_id>', methods=['DELETE'])
+@admin_required
+def delete_email_provider(provider_id):
+    """Remove an email provider."""
+    if not EmailProviderService.delete_provider(provider_id):
+        return jsonify({'error': 'Provider not found'}), 404
+    return jsonify({'success': True}), 200
+
+
+# ==========================================
+# INBOUND BOUNCE / COMPLAINT WEBHOOK (roadmap #24)
+# ==========================================
+
+@notifications_bp.route('/inbound/email', methods=['POST'])
+def inbound_email_webhook():
+    """Signed inbound webhook for provider bounce/complaint notifications.
+
+    Provider-agnostic: ``?provider=sendgrid|postmark|ses|mailgun|generic``
+    selects the payload mapping. The body is authenticated with an HMAC-SHA256
+    signature over the RAW request bytes (header ``X-ServerKit-Signature`` =
+    ``sha256=<hex>``) using the ``notify.inbound_secret`` setting. The endpoint
+    404s while that secret is unset (feature off) and 401s on a bad signature.
+    Recorded events correlate to the originating delivery by provider
+    message-id and drive the address auto-mute.
+    """
+    secret = SettingsService.get(INBOUND_SECRET_KEY)
+    if not secret:
+        # Not configured — do not reveal the endpoint exists.
+        return jsonify({'error': 'Not found'}), 404
+
+    raw = request.get_data() or b''
+    provided = request.headers.get(INBOUND_SIGNATURE_HEADER, '') or ''
+    expected = 'sha256=' + hmac.new(
+        secret.encode('utf-8'), raw, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(provided, expected):
+        return jsonify({'error': 'Invalid signature'}), 401
+
+    try:
+        payload = json.loads(raw.decode('utf-8')) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        return jsonify({'error': 'Invalid JSON body'}), 400
+
+    provider = request.args.get('provider', 'generic')
+    recorded = BounceService.ingest(provider, payload)
+    return jsonify({
+        'recorded': bool(recorded),
+        'events': len(recorded),
+        'addresses': [s.email for s in recorded],
+    }), 200
+
+
+# ==========================================
+# BOUNCE SUPPRESSION — user unmute + admin list
+# ==========================================
+
+@notifications_bp.route('/preferences/email/unmute', methods=['POST'])
+@jwt_required()
+def unmute_own_email():
+    """Clear a bounce-mute on the current user's notification email."""
+    current_user_id = get_jwt_identity()
+    prefs = NotificationPreferences.get_or_create(current_user_id)
+    user = User.query.get(current_user_id)
+    email = prefs.email or (user.email if user else None)
+    if not email:
+        return jsonify({'error': 'No notification email on file'}), 400
+    state = BounceService.unmute(email)
+    return jsonify({
+        'success': True,
+        'email_status': state.to_dict() if state is not None else None,
+    }), 200
+
+
+@notifications_bp.route('/admin/bouncing', methods=['GET'])
+@admin_required
+def admin_list_bouncing():
+    """List addresses currently muted for bouncing/complaints (admin)."""
+    muted_only = request.args.get('all', '').lower() not in ('1', 'true', 'yes')
+    rows = BounceService.list_bouncing(muted_only=muted_only)
+    return jsonify({
+        'addresses': [r.to_dict() for r in rows],
+        'emails': [r.email for r in rows],
+    }), 200

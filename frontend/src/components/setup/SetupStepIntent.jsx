@@ -1,34 +1,38 @@
-import React, { useState } from 'react';
+import { useState } from 'react';
 import { Globe, Code, Server, GitBranch, Check } from 'lucide-react';
+
+import { useTranslation } from 'react-i18next';
+import { Button as SharedButton } from '@/components/ui/button';
 
 const USE_CASE_OPTIONS = [
     {
         id: 'wordpress',
-        label: 'WordPress Sites',
-        description: 'Blogs, stores, content sites with managed MySQL & PHP',
+        labelKey: 'app.setupStepIntent.wordpressSites', label: 'WordPress sites',
+        descriptionKey: 'app.setupStepIntent.blogsStoresContentSitesWithManaged', description: 'Blogs, stores, content sites with managed MySQL and PHP',
         icon: Globe,
     },
     {
         id: 'web-apps',
-        label: 'Web Applications',
-        description: 'Node.js, Python, PHP, or Docker-based apps',
+        labelKey: 'app.setupStepIntent.webApplications', label: 'Web services',
+        descriptionKey: 'app.setupStepIntent.nodeJsPythonPhpOrDocker', description: 'Node.js, Python, PHP, or Docker-based services',
         icon: Code,
     },
     {
         id: 'self-hosted',
-        label: 'Self-Hosted Services',
-        description: 'Nextcloud, Vaultwarden, Wiki.js, media servers',
+        labelKey: 'app.setupStepIntent.selfHostedServices', label: 'Self-hosted services',
+        descriptionKey: 'app.setupStepIntent.nextcloudVaultwardenWikiJsMediaServers', description: 'Nextcloud, Vaultwarden, Wiki.js, media servers',
         icon: Server,
     },
     {
         id: 'devops',
-        label: 'DevOps & Monitoring',
-        description: 'CI/CD, Grafana, Prometheus, log aggregation',
+        labelKey: 'app.setupStepIntent.devopsMonitoring', label: 'DevOps and monitoring',
+        descriptionKey: 'app.setupStepIntent.ciCdGrafanaPrometheusLogAggregation', description: 'CI/CD, Grafana, Prometheus, log aggregation',
         icon: GitBranch,
     },
 ];
 
 const SetupStepIntent = ({ selections, onComplete }) => {
+    const { t } = useTranslation();
     const [selectedSet, setSelectedSet] = useState(new Set(selections || []));
 
     function toggleSelection(id) {
@@ -49,9 +53,9 @@ const SetupStepIntent = ({ selections, onComplete }) => {
 
     return (
         <div className="wizard-step">
-            <h2 className="wizard-step-title">What will you use this server for?</h2>
+            <h2 className="wizard-step-title">{t('app.setupStepIntent.whatWillYouUseThisServer', 'What will you use this server for?')}</h2>
             <p className="wizard-step-description">
-                Select all that apply. This helps us tailor recommendations for you.
+                {t('app.setupStepIntent.selectAllThatApplyThisHelps', 'Select all that apply. This helps us tailor recommendations for you.')}
             </p>
 
             <div className="option-grid">
@@ -77,10 +81,10 @@ const SetupStepIntent = ({ selections, onComplete }) => {
                 })}
             </div>
 
-            <div className="wizard-nav" style={{ borderTop: 'none', marginTop: 0, paddingTop: 0 }}>
-                <button className="btn-wizard-next" onClick={handleContinue}>
-                    Continue
-                </button>
+            <div className="wizard-nav wizard-nav--flush">
+                <SharedButton variant="unstyled" type="button" className="btn-wizard-next" onClick={handleContinue}>
+                    {t('common.actions.continue', 'Continue')}
+                </SharedButton>
             </div>
         </div>
     );

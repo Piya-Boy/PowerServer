@@ -15,34 +15,22 @@ on:
       - 'backend/app/services/**'
       - 'backend/tests/test_utils_system*.py'
 
+# The mocked `unit-tests` job that used to lead this file was removed: it ran
+# `pytest tests/test_utils_system.py`, and Backend CI's
+# `pytest tests -v` already collects that exact file — there is no pytest.ini,
+# addopts, or collect_ignore narrowing it. What is left here is the part
+# Backend CI genuinely cannot do: exercise the package-manager detection
+# against real apt/dnf inside real distro images.
 jobs:
   # ──────────────────────────────────────────────────────────────────
-  # Job 1: Mocked unit tests — fast, validates all logic
-  # ──────────────────────────────────────────────────────────────────
-  unit-tests:
-    name: Unit Tests
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-
-      - name: Install test deps
-        run: pip install pytest
-
-      - name: Run unit tests
-        working-directory: backend
-        run: python -m pytest tests/test_utils_system.py -v
-
-  # ──────────────────────────────────────────────────────────────────
-  # Job 2: Integration tests on real distros (no mocks)
+  # Job 1: Integration tests on real distros (no mocks)
   # ──────────────────────────────────────────────────────────────────
   integration-tests:
     name: Integration (${{ matrix.distro }})
     runs-on: ubuntu-latest
+    # A wedged apt mirror once held the ubuntu job "in progress" for 2 h, and
+    # Version Bump waits on every sibling — fail fast instead of blocking dev.
+    timeout-minutes: 15
 
     strategy:
       fail-fast: false
@@ -68,15 +56,15 @@ jobs:
       DEBIAN_FRONTEND: noninteractive
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Python & pytest
         shell: bash
         run: |
           if command -v apt-get >/dev/null 2>&1; then
             rm -rf /var/lib/apt/lists/*
-            apt-get update
-            apt-get install -y python3 python3-pip
+            apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30 update
+            apt-get -o Acquire::Retries=3 -o Acquire::http::Timeout=30               -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold               install -y python3 python3-pip
           elif command -v dnf >/dev/null 2>&1; then
             dnf install -y python3 python3-pip
           elif command -v yum >/dev/null 2>&1; then
@@ -91,14 +79,28 @@ jobs:
         run: python3 -m pytest tests/test_utils_system_integration.py -v
 
   # ──────────────────────────────────────────────────────────────────
-  # Job 3: Audit — grep for raw subprocess patterns in services
+  # Job 2: Audit — grep for raw subprocess patterns in services
   # ──────────────────────────────────────────────────────────────────
   audit-raw-patterns:
     name: Audit Raw Subprocess Patterns
     runs-on: ubuntu-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+
+      # The ratchet (plan 75 §G1). The grep steps below check a hand-listed set
+      # of files for three known-bad patterns; this counts EVERY raw
+      # subprocess call site under backend/app and fails if the total grew.
+      # A grep cannot do this honestly — it also matches comments, docstrings
+      # and `except subprocess.SubprocessError` — so the census is AST-based.
+      - name: Raw subprocess census (ceiling may only go down)
+        working-directory: backend
+        run: python3 tests/raw_subprocess_census.py
 
       - name: Check for raw 'sudo systemctl' calls in migrated services
         run: |

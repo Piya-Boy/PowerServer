@@ -1,0 +1,31 @@
+// Services (systemd) tab on Server Detail. The units list is a DataTable
+// (.sk-dtable owns its look); these rules style the toolbar and cell content.
+
+.server-services {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+
+    // The toolbar row is the shared ListToolbar (.sk-listhead).
+
+    &__actions {
+        display: flex;
+        gap: 0.4rem;
+    }
+
+    &__desc {
+        color: var(--text-dim);
+        font-size: $text-sm;
+        max-width: 360px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+    }
+
+    &__row-actions {
+        display: flex;
+        gap: 0.35rem;
+        flex-wrap: wrap;
+        justify-content: flex-end;
+    }
+}

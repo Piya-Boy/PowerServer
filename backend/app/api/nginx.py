@@ -1,27 +1,12 @@
-from flask import Blueprint, request, jsonify
-from flask_jwt_extended import jwt_required, get_jwt_identity
-from app.models import User
+from flask import Blueprint, jsonify
+from app.middleware.rbac import admin_required
 from app.services.nginx_service import NginxService
+from app.api._request import json_object
 
 nginx_bp = Blueprint('nginx', __name__)
 
 
-def admin_required(fn):
-    """Decorator to require admin role."""
-    from functools import wraps
-
-    @wraps(fn)
-    def wrapper(*args, **kwargs):
-        current_user_id = get_jwt_identity()
-        user = User.query.get(current_user_id)
-        if not user or user.role != 'admin':
-            return jsonify({'error': 'Admin access required'}), 403
-        return fn(*args, **kwargs)
-    return wrapper
-
-
 @nginx_bp.route('/status', methods=['GET'])
-@jwt_required()
 @admin_required
 def get_status():
     """Get Nginx service status."""
@@ -30,7 +15,6 @@ def get_status():
 
 
 @nginx_bp.route('/test', methods=['POST'])
-@jwt_required()
 @admin_required
 def test_config():
     """Test Nginx configuration syntax."""
@@ -39,7 +23,6 @@ def test_config():
 
 
 @nginx_bp.route('/reload', methods=['POST'])
-@jwt_required()
 @admin_required
 def reload_nginx():
     """Reload Nginx configuration."""
@@ -48,7 +31,6 @@ def reload_nginx():
 
 
 @nginx_bp.route('/restart', methods=['POST'])
-@jwt_required()
 @admin_required
 def restart_nginx():
     """Restart Nginx service."""
@@ -57,7 +39,6 @@ def restart_nginx():
 
 
 @nginx_bp.route('/sites', methods=['GET'])
-@jwt_required()
 @admin_required
 def list_sites():
     """List all Nginx sites."""
@@ -66,11 +47,10 @@ def list_sites():
 
 
 @nginx_bp.route('/sites', methods=['POST'])
-@jwt_required()
 @admin_required
 def create_site():
     """Create a new Nginx site configuration."""
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400
@@ -93,7 +73,6 @@ def create_site():
 
 
 @nginx_bp.route('/sites/<name>/enable', methods=['POST'])
-@jwt_required()
 @admin_required
 def enable_site(name):
     """Enable a site."""
@@ -102,7 +81,6 @@ def enable_site(name):
 
 
 @nginx_bp.route('/sites/<name>/disable', methods=['POST'])
-@jwt_required()
 @admin_required
 def disable_site(name):
     """Disable a site."""
@@ -111,7 +89,6 @@ def disable_site(name):
 
 
 @nginx_bp.route('/sites/<name>', methods=['DELETE'])
-@jwt_required()
 @admin_required
 def delete_site(name):
     """Delete a site configuration."""
@@ -120,11 +97,10 @@ def delete_site(name):
 
 
 @nginx_bp.route('/sites/<name>/ssl', methods=['POST'])
-@jwt_required()
 @admin_required
 def add_ssl_to_site(name):
     """Add SSL configuration to a site."""
-    data = request.get_json()
+    data = json_object()
 
     if not data:
         return jsonify({'error': 'No data provided'}), 400

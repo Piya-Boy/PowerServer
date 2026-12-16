@@ -1,0 +1,111 @@
+// ============================================
+// TOAST NOTIFICATION STYLES
+// ============================================
+
+.toast-container {
+    position: fixed;
+    top: $space-4;
+    right: $space-4;
+    z-index: 9999;
+    display: flex;
+    flex-direction: column;
+    gap: $space-2;
+    max-width: 400px;
+    pointer-events: none;
+}
+
+.toast {
+    display: flex;
+    align-items: flex-start;
+    gap: $space-3;
+    padding: $space-3 $space-4;
+    border-radius: $radius-control;
+    background: $bg-card;
+    border: 1px solid $border-subtle;
+    box-shadow: $shadow-overlay;
+    pointer-events: auto;
+    animation: toast-slide-in 0.3s ease-out;
+
+    &-icon {
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+
+        svg {
+            width: 18px;
+            height: 18px;
+        }
+    }
+
+    &-message {
+        flex: 1;
+        font-size: $text-xs;
+        line-height: 1.4;
+        color: $text-primary;
+    }
+
+    &-dismiss {
+        flex-shrink: 0;
+        background: none;
+        border: none;
+        padding: $space-1;
+        cursor: pointer;
+        color: $text-tertiary;
+        border-radius: $radius-badge;
+        @include transition(all);
+
+        &:hover {
+            color: $text-primary;
+            background: $bg-hover;
+        }
+    }
+
+    // Variants
+    &-success {
+        border-color: fade($success-raw, 30%);
+        background: fade($success-raw, 10%);
+
+        .toast-icon {
+            color: $success;
+        }
+    }
+
+    &-error {
+        border-color: fade($danger-raw, 30%);
+        background: fade($danger-raw, 10%);
+
+        .toast-icon {
+            color: $danger;
+        }
+    }
+
+    &-warning {
+        border-color: fade($warning-raw, 30%);
+        background: fade($warning-raw, 10%);
+
+        .toast-icon {
+            color: $warning;
+        }
+    }
+
+    &-info {
+        border-color: fade($accent-primary-raw, 30%);
+        background: fade($accent-primary-raw, 10%);
+
+        .toast-icon {
+            color: $accent-primary;
+        }
+    }
+}
+
+@keyframes toast-slide-in {
+    from {
+        opacity: 0;
+        transform: translateX(100%);
+    }
+    to {
+        opacity: 1;
+        transform: translateX(0);
+    }
+}
